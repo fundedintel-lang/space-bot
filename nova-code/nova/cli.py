@@ -46,6 +46,11 @@ Commands:
   /sessions             list saved sessions
   /resume <name>        load a saved session ('latest' works too)
   /undo                 restore files from the last checkpoint
+  /rewind [n]           list checkpoints, or restore checkpoint n (discards newer)
+  /attach [path]        attach a file/image to your next task ('clear' detaches all)
+  /voice [seconds]      record audio, transcribe it, run it as a task
+  /mcp                  MCP servers: status + tools (connects if needed)
+  /skills               list installed skills (SKILL.md bundles)
   /init                 create AGENT.md + .nova.toml in this project
   /doctor               check provider connectivity & config
   /exit, /quit          leave (Ctrl-D also works)
@@ -296,6 +301,16 @@ def handle_command(agent: Agent, ui: UI, raw: str) -> bool:
         if agent.mcp.connected:
             ui.println(ui.dim("  tools are live as mcp__<server>__<tool> — "
                               "try: /tools"))
+    elif cmd == "/skills":
+        if not agent.skills.skills:
+            ui.println("  (no skills installed)")
+            ui.println(ui.dim("  put folders with SKILL.md in ~/.config/nova/skills/ "
+                              "or <project>/.nova/skills/"))
+        else:
+            ui.println(ui.bold("Skills:"))
+            for name, s in sorted(agent.skills.skills.items()):
+                ui.println(f"  • {name} — {s.description}")
+            ui.println(ui.dim("  the model activates them automatically via the skill tool"))
     elif cmd == "/init":
         cmd_init(cfg.workspace, ui)
         agent.refresh_system_prompt()
@@ -485,7 +500,7 @@ def main(argv: list[str] | None = None) -> int:
         argv = argv[1:]
 
     # standalone subcommands
-    if argv and argv[0] in ("doctor", "models", "init", "mcp", "voice"):
+    if argv and argv[0] in ("doctor", "models", "init", "mcp", "voice", "skills"):
         sub, rest = argv[0], argv[1:]
         p = argparse.ArgumentParser(prog=f"nova {sub}")
         p.add_argument("--provider")
@@ -524,6 +539,20 @@ def main(argv: list[str] | None = None) -> int:
                 return 0 if mgr.connected else 1
             finally:
                 mgr.close_all()
+        if sub == "skills":
+            from nova.skills import SkillCatalog
+            cat = SkillCatalog()
+            skills = cat.discover(workspace)
+            if not skills:
+                ui.println("  (no skills installed)")
+                ui.println(ui.dim("  put folders with SKILL.md in ~/.config/nova/skills/ "
+                                  "or <project>/.nova/skills/"))
+                return 0
+            ui.println(ui.bold(f"{len(skills)} skill(s):"))
+            for s in sorted(skills, key=lambda x: x.name):
+                ui.println(f"  • {s.name} — {s.description}")
+                ui.println(ui.dim(f"    path: {s.path}"))
+            return 0
         if sub == "voice":
             provider = Provider(cfg)
             ui.println(ui.dim(f"🎙 recording {a.seconds}s — speak now…"))

@@ -24,10 +24,11 @@ from typing import Callable
 
 READ_TOOLS = {
     "list_files", "read_file", "grep", "glob", "git_status", "git_diff",
+    "read_notebook", "bash_poll",
 }
-WRITE_TOOLS = {"write_file", "edit_file"}
-SHELL_TOOLS = {"bash"}
-NET_TOOLS = {"fetch_url"}
+WRITE_TOOLS = {"write_file", "edit_file", "apply_patch", "edit_notebook"}
+SHELL_TOOLS = {"bash", "bash_run"}
+NET_TOOLS = {"fetch_url", "web_search"}
 ALWAYS_OK = {"todo_write", "task"}
 
 Confirmer = Callable[[str, str], object]  # (tool_name, summary) -> bool | "always"

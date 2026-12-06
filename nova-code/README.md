@@ -78,9 +78,11 @@ nova --attach screenshot.png -p "is screenshot me kya problem hai"  # image atta
 
 | Feature | Detail |
 |---|---|
-| **11 core tools** | `read_file`, `write_file`, `edit_file` (diff preview ke saath), `bash`, `grep`, `glob`, `list_files`, `todo_write`, `git_status`, `git_diff`, `fetch_url` |
+| **19 tools** | `read_file`, `write_file`, `edit_file` (multi-edit), `apply_patch` (multi-file diff), `bash`, `bash_run`/`bash_poll` (background), `grep`, `glob`, `list_files`, `todo_write`, `git_status`, `git_diff`, `fetch_url`, `web_search`, `read_notebook`/`edit_notebook`, `skill` |
 | **MCP support** | Koi bhi MCP server (`npx`, python, docker) plug karo — uske tools Nova me `mcp__server__tool` ban jayenge. Read-only tools plan-mode me auto-allow hote hain |
 | **Sub-agents** | `task` tool — bade task ko chhote independent agents me bato. Ek step me multiple task calls **parallel** chalte hain, sub-agent apna summary de deta hai |
+| **Parallel tool execution** | Ek turn me independent tool calls ek saath chale — reads, greps, sub-agents sab parallel. Same-file writes auto-serialise (safe). Agent loop 10x faster |
+| **Skills** | Claude Code-style SKILL.md bundles — reusable instruction sets. Discovered from `~/.config/nova/skills/` + `<project>/.nova/skills/`. Model activates them via the `skill` tool. `nova skills` lists them. Bundled: `code-review`, `debug-test` |
 | **Full TUI** | `nova --tui` — curses-based full-screen UI: scrollable transcript, live streaming, tool calls, permission prompts (`y`/`n`/`a`), status bar, keyboard navigation |
 | **Attach** | Image (vision models ke liye base64) + text files attach karo — `--attach` flag ya `/attach`. 10MB limit, binary files safely skip ho jati hain |
 | **Voice input** | `/voice` ya `nova voice` — mic se record, provider ke `/audio/transcriptions` se text, phir agent chalu |
@@ -155,6 +157,30 @@ ek recorder chahiye: Linux pe `ffmpeg` ya `sox`, macOS pe `ffmpeg` (brew).
 Bina recorder ke clear install instructions milte hain, crash nahi hota.
 `NOVA_AUDIO_MODEL` env se model set kar sakte ho.
 
+### Headless / library mode
+
+Nova ko kisi bhi Python script, CI, ya server me embed karo — terminal chahiye nahi:
+
+```python
+from nova.api import Nova
+
+nova = Nova(workspace="/path/to/project", mode="auto")
+result = nova.run("fix the failing tests, then run them again")
+print(result)
+
+# stream events as they happen:
+for event in nova.stream("refactor the parser"):
+    if event["type"] == "text":
+        print(event["text"], end="", flush=True)
+
+nova.undo()          # rewind last checkpoint
+nova.skills()        # list installed skills
+```
+
+Zero dependencies, works headless. `mode="auto"` gives edits automatically;
+pass `confirm=lambda tool, summary: True` for full auto, or omit for safe
+deny-by-default in scripts.
+
 ### Modes samjho
 
 | Mode | Reads | File edits | Shell | MCP non-readonly | Kab use karo |
@@ -215,20 +241,24 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 ```
 nova-code/
 ├── nova/
-│   ├── cli.py          entry point, REPL, slash commands, TUI launch, doctor/models/init/mcp/voice
-│   ├── agent.py        ★ agent loop: model → tools → verify → repeat, sub-agents, attach, cancel
+│   ├── cli.py          entry point, REPL, slash commands, TUI launch, doctor/models/init/mcp/voice/skills
+│   ├── agent.py        ★ agent loop: parallel tool execution, sub-agents, attach, skills, cancel
 │   ├── providers.py    ek OpenAI-compatible client sab backends ke liye (SSE streaming, audio)
-│   ├── tools.py        11 tools, sandbox, checkpoints/rewind/undo
+│   ├── tools.py        19 tools, sandbox, checkpoints/rewind/undo, apply_patch, bg-bash
 │   ├── mcp.py          MCP client — stdio JSON-RPC, mcp__server__tool dispatch
 │   ├── permissions.py  plan/ask/auto/bypass gate, MCP read-only hints
+│   ├── skills.py       SKILL.md discovery + activation
+│   ├── api.py          headless library API (Nova.run / Nova.stream)
 │   ├── prompt.py       system prompt + project context (AGENT.md, git, tree)
 │   ├── session.py      history, compaction, save/resume, attachments
 │   ├── tui.py          full-screen curses TUI (scroll, prompts, status bar)
 │   ├── voice.py        voice recording (ffmpeg/sox) → transcription
 │   ├── config.py       presets + TOML/env config
 │   └── ui.py           spinner, streaming, diffs, permission prompts
-├── tests/              46 tests — tools, agent loop, providers HTTP, MCP (real subprocess),
-│                       sub-agents (parallel), rewind, attach, voice, TUI (pty)
+├── skills/             bundled skills: code-review, debug-test
+├── tests/              69 tests — tools, agent loop, providers HTTP, MCP (real subprocess),
+│                       sub-agents (parallel), rewind, attach, voice, TUI (pty),
+│                       apply_patch, background bash, notebook, skills, headless API
 └── pyproject.toml      zero dependencies, `nova` console script
 ```
 
@@ -236,7 +266,7 @@ nova-code/
 
 ```bash
 cd nova-code
-python3 -m unittest discover -s tests -v    # 46 tests, sab offline (fake server/stub)
+python3 -m unittest discover -s tests -v    # 69 tests, sab offline (fake server/stub)
 ```
 
 Tests me ek fake OpenAI-compatible server + ek real MCP stdio server subprocess

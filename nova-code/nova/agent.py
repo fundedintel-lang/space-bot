@@ -70,6 +70,27 @@ TASK_TOOL_DEF = {
     },
 }
 
+SKILL_TOOL_DEF = {
+    "type": "function",
+    "function": {
+        "name": "skill",
+        "description": (
+            "Activate a skill by name. Skills are reusable instruction "
+            "bundles (see the available skills list in your system prompt). "
+            "When a task matches a skill's description, call this tool to "
+            "load its detailed instructions, then follow them. Only call "
+            "when relevant."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string",
+                         "description": "Skill name from the catalog"},
+            },
+            "required": ["name"],
+        },
+    },
+}
+
 
 class AgentCancelled(Exception):
     pass
@@ -188,6 +209,7 @@ class Agent:
         self._confirm_lock = _confirm_lock or threading.Lock()
         self.cancel_event = threading.Event()
         self.pending_attachments: list[Path] = []
+        self._file_lock_guard = threading.Lock()
 
         self.permissions = PermissionManager(
             mode=config.mode,
@@ -216,6 +238,11 @@ class Agent:
         self.session = Session(
             config.workspace,
             build_system_prompt(config.workspace, config.mode))
+        # Skills: discover + inject catalog into the system prompt.
+        from nova.skills import SkillCatalog
+        self.skills = SkillCatalog()
+        self.skills.discover(config.workspace)
+        self._refresh_skills_prompt()
         self.subagent_factory = subagent_factory or (
             None if _is_subagent else self._default_subagent)
         self.tools = self._build_tools()
@@ -225,9 +252,19 @@ class Agent:
         tools = list(TOOL_DEFS)
         if not self.is_subagent:
             tools.append(TASK_TOOL_DEF)
+            tools.append(SKILL_TOOL_DEF)
         if self.mcp.connected:
             tools.extend(self.mcp.tool_defs())
         return tools
+
+    def _refresh_skills_prompt(self):
+        """Append the skills catalog to the system prompt (first message)."""
+        catalog = self.skills.catalog_text()
+        if self.session.messages and self.session.messages[0]["role"] == "system":
+            base = self.session.messages[0]["content"]
+            if ("Available skills" not in base
+                    and "(no skills installed" not in base):
+                self.session.messages[0]["content"] = base + "\n\n" + catalog
 
     def refresh_tools(self):
         self.tools = self._build_tools()
@@ -365,24 +402,45 @@ class Agent:
             self.compact(quiet=True)
         return final_text
 
-    # -- tool execution (parallel for multiple sub-agent tasks) ---------------------
+    # -- tool execution (parallel for independent calls + sub-agent tasks) --------
     def _execute_calls(self, api_calls: list[dict]) -> list[tuple[str, dict]]:
         results: list[tuple[str, dict] | None] = [None] * len(api_calls)
-        task_idx = [i for i, c in enumerate(api_calls)
-                    if c["function"]["name"] == "task" and self.subagent_factory]
+        # A per-file lock keeps parallel writes to the same file safe.
+        write_locks: dict[str, threading.Lock] = {}
+
+        def _file_lock(name: str, args: dict) -> threading.Lock | None:
+            wtools = {"write_file", "edit_file", "apply_patch", "edit_notebook"}
+            if name not in wtools:
+                return None
+            path = args.get("path")
+            if not path:
+                return None
+            key = str(self.config.workspace) + "|" + str(path)
+            with self._file_lock_guard:
+                if key not in write_locks:
+                    write_locks[key] = threading.Lock()
+                return write_locks[key]
 
         def run_one(i):
-            results[i] = self._execute_call(api_calls[i])
-
-        if len(task_idx) > 1:
-            with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(3, len(task_idx))) as pool:
-                list(pool.map(run_one, task_idx))
-        elif task_idx:
-            run_one(task_idx[0])
-        for i, call in enumerate(api_calls):
-            if results[i] is None:
+            call = api_calls[i]
+            name = call["function"]["name"]
+            try:
+                args = json.loads(call["function"].get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            lock = _file_lock(name, args)
+            if lock is not None:
+                with lock:
+                    results[i] = self._execute_call(call)
+            else:
                 results[i] = self._execute_call(call)
+
+        # All calls run concurrently (sub-agents, reads, shell, net).
+        # The permission confirmer is serialised by its own shared lock, so
+        # parallel prompts never collide; same-file writes serialize above.
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(8, max(1, len(api_calls)))) as pool:
+            list(pool.map(run_one, range(len(api_calls))))
         return results  # type: ignore[return-value]
 
     def _execute_call(self, call: dict) -> tuple[str, dict]:
@@ -399,6 +457,22 @@ class Agent:
         summary = tool_summary(name, args)
         if self.ui:
             self.ui.tool_call(name, summary)
+
+        if name == "skill":
+            if self.is_subagent or not hasattr(self, "skills"):
+                return ("Skills are not available in this context."), {}
+            skill = self.skills.get(args.get("name", ""))
+            if skill is None:
+                avail = ", ".join(sorted(self.skills.skills)) or "(none)"
+                return (f"unknown skill {args.get('name')!r}. "
+                        f"Available: {avail}"), {}
+            # Inject the skill body as a system message for this turn.
+            self.session.messages.append({
+                "role": "system",
+                "content": f"[Active skill: {skill.name}]\n\n{skill.body}",
+            })
+            return (f"Skill '{skill.name}' activated. Its instructions are now "
+                    "in your context — follow them for this task."), {}
 
         if name == "task":
             if not self.subagent_factory:

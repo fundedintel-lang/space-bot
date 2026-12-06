@@ -18,8 +18,10 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -81,12 +83,49 @@ TOOL_DEFS: list[dict] = [
              "content": {"type": "string"}},
             ["path", "content"]),
     _schema("edit_file",
-            "Replace an exact, unique string in an existing file. "
-            "old_text must match exactly once.",
+            "Replace exact strings in an existing file. Either one old_text/"
+            "new_text pair, or an array of {old_text,new_text} edits applied "
+            "in order (each must be unique at the time it is applied).",
             {"path": {"type": "string"},
-             "old_text": {"type": "string"},
-             "new_text": {"type": "string"}},
-            ["path", "old_text", "new_text"]),
+             "old_text": {"type": "string", "description": "Single-edit mode"},
+             "new_text": {"type": "string", "description": "Single-edit mode"},
+             "edits": {"type": "array", "description": "Multi-edit mode: "
+                          "[{old_text, new_text}, ...] applied in order",
+                          "items": {"type": "object",
+                                    "properties": {
+                                        "old_text": {"type": "string"},
+                                        "new_text": {"type": "string"}},
+                                    "required": ["old_text", "new_text"]}}},
+            ["path"]),
+    _schema("apply_patch",
+            "Apply a unified-diff style patch to one or many files in one "
+            "atomic call. Use this for multi-hunk or multi-file edits — "
+            "faster and more reliable than many separate edit_file calls. "
+            "The patch body uses *** Begin Patch / *** Update File: <path> / "
+            "@@ hunks with -old / +new lines / *** End Patch markers.",
+            {"patch": {"type": "string",
+                       "description": "Patch text with Begin/Update/End markers"}},
+            ["patch"]),
+    _schema("web_search",
+            "Search the web for current information. Returns titles, URLs and "
+            "snippets. Use for facts, recent events, packages, or anything "
+            "beyond the local workspace.",
+            {"query": {"type": "string"},
+             "max_results": {"type": "integer", "description": "Default 5"}},
+            ["query"]),
+    _schema("read_notebook",
+            "Read a Jupyter notebook (.ipynb) as a readable summary of its "
+            "cells (index, type, and code/markdown text). Use instead of "
+            "read_file for notebooks.",
+            {"path": {"type": "string"}},
+            ["path"]),
+    _schema("edit_notebook",
+            "Edit a Jupyter notebook cell by index. Set new cell source text, "
+            "or clear a cell. Read the notebook first to get cell indices.",
+            {"path": {"type": "string"},
+             "cell_index": {"type": "integer", "description": "0-based cell index"},
+             "new_source": {"type": "string", "description": "New cell source"}},
+            ["path", "cell_index"]),
     _schema("bash",
             "Run a shell command in the workspace and return stdout+stderr. "
             "Use for tests, builds, git, package managers. Keep commands "
@@ -94,6 +133,20 @@ TOOL_DEFS: list[dict] = [
             {"command": {"type": "string"},
              "timeout": {"type": "integer", "description": "Seconds, default 120"}},
             ["command"]),
+    _schema("bash_run",
+            "Start a long-running shell command in the background and return "
+            "a job id immediately (does NOT block). Use for builds, test "
+            "suites, servers, or anything that takes too long for one bash "
+            "call. Poll progress with bash_poll.",
+            {"command": {"type": "string"}},
+            ["command"]),
+    _schema("bash_poll",
+            "Check a background bash job started by bash_run. Returns the new "
+            "output since the last poll, whether it is still running, and the "
+            "exit code if it finished. Call repeatedly until 'running: false'.",
+            {"job_id": {"type": "string"},
+             "timeout": {"type": "integer", "description": "Wait seconds, default 10"}},
+            ["job_id"]),
     _schema("grep",
             "Search file contents with a regex. Returns path:line:match. "
             "Skips binary files and ignored directories.",
@@ -166,6 +219,8 @@ class ToolRunner:
         self.todos: list[dict] = []
         self._checkpoint_dir: Path | None = None
         self._checkpoint_manifest: list[dict] = []
+        self._jobs: dict[str, dict] = {}   # background bash jobs
+        self._job_lock = threading.Lock()
 
     # -- path safety ------------------------------------------------------------
     def _resolve(self, path: str | None) -> Path:
@@ -466,6 +521,32 @@ class ToolRunner:
         if not target.exists():
             raise ToolError(f"file not found: {args['path']} — use write_file to create it.")
         text = target.read_text(encoding="utf-8", errors="strict")
+        # multi-edit mode: list of {old_text, new_text}
+        if "edits" in args and args["edits"]:
+            edits = args["edits"]
+            original = text
+            for i, ed in enumerate(edits, 1):
+                old = ed.get("old_text")
+                new = ed.get("new_text")
+                if old is None:
+                    raise ToolError(f"edit {i} is missing 'old_text'.")
+                if text.count(old) == 0:
+                    raise ToolError(
+                        f"edit {i}: old_text not found in {args['path']}. "
+                        "Read the file again and copy exact text.")
+                if text.count(old) > 1:
+                    raise ToolError(
+                        f"edit {i}: old_text appears {text.count(old)} times — "
+                        "include more surrounding context to make it unique.")
+                text = text.replace(old, new, 1)
+            self._snapshot(target)
+            target.write_text(text, encoding="utf-8")
+            diff = "\n".join(difflib.unified_diff(
+                original.splitlines(), text.splitlines(),
+                fromfile=str(args["path"]), tofile=str(args["path"]), lineterm=""))
+            rel = target.relative_to(self.workspace) if not self.allow_outside else target
+            return f"Applied {len(edits)} edits to {rel}.", {"diff": diff, "path": str(rel)}
+        # single-edit mode
         old_text, new_text = args["old_text"], args["new_text"]
         count = text.count(old_text)
         if count == 0:
@@ -485,6 +566,115 @@ class ToolRunner:
         rel = target.relative_to(self.workspace) if not self.allow_outside else target
         return f"Edited {rel}.", {"diff": diff, "path": str(rel)}
 
+    # -- apply_patch (multi-file unified-diff-style atomic edit) -------------------
+    def _tool_apply_patch(self, args):
+        patch = args["patch"]
+        if "*** Begin Patch" not in patch or "*** End Patch" not in patch:
+            raise ToolError(
+                "apply_patch expects '*** Begin Patch' ... '*** End Patch' markers.")
+        body = patch.split("*** Begin Patch", 1)[1].split("*** End Patch", 1)[0]
+        # Split into per-file sections, keeping the marker so we know add vs update
+        sections = re.split(r"\*\*\* (Update|Add) File: ", body)
+        # sections: [preamble, kind, path+body, kind, path+body, ...]
+        plans: list[tuple[Path, bool, str]] = []  # (path, is_add, body_text)
+        for k in range(1, len(sections) - 1, 2):
+            kind = sections[k]            # "Update" or "Add"
+            chunk = sections[k + 1]
+            lines = chunk.splitlines()
+            path_str = lines[0].strip() if lines else ""
+            fpath = self._resolve(path_str)
+            body_text = "\n".join(lines[1:])
+            plans.append((fpath, kind == "Add", body_text))
+        if not plans:
+            raise ToolError("patch contained no file sections.")
+        files_changed: list[str] = []
+        all_diffs: list[str] = []
+        # Validate + compute new contents (all or nothing)
+        new_contents: dict[Path, str] = {}
+        old_contents: dict[Path, str] = {}
+        for fpath, is_add, body_text in plans:
+            if is_add:
+                if fpath.exists():
+                    raise ToolError(f"cannot Add File {fpath} — it already exists.")
+                add_lines = [l[1:] for l in body_text.splitlines() if l.startswith("+")]
+                new_contents[fpath] = "\n".join(add_lines) + "\n"
+                old_contents[fpath] = ""
+            else:
+                if not fpath.exists():
+                    raise ToolError(f"cannot Update File {fpath} — file not found.")
+                old = fpath.read_text(encoding="utf-8", errors="replace")
+                old_contents[fpath] = old
+                new_text, err = self._apply_hunks(old, body_text.splitlines(), str(fpath))
+                if err:
+                    raise ToolError(err)
+                new_contents[fpath] = new_text
+        # Snapshot + write
+        for fpath in new_contents:
+            self._snapshot(fpath)
+        for fpath, new in new_contents.items():
+            fpath.parent.mkdir(parents=True, exist_ok=True)
+            fpath.write_text(new, encoding="utf-8")
+            rel = fpath.relative_to(self.workspace) if not self.allow_outside else fpath
+            files_changed.append(str(rel))
+            diff = "\n".join(difflib.unified_diff(
+                old_contents[fpath].splitlines(), new.splitlines(),
+                fromfile=str(rel), tofile=str(rel), lineterm=""))
+            all_diffs.append(diff)
+        return (f"Applied patch — {len(files_changed)} file(s) changed: "
+                + ", ".join(files_changed)), {"diff": "\n".join(all_diffs), "files": files_changed}
+
+    def _apply_hunks(self, text: str, hunk_lines: list[str], rel_path: str):
+        """Apply @@ hunks (unified-diff style) to text. Returns (new_text, error)."""
+        lines = text.splitlines()
+        hunks: list[tuple[int, list[str]]] = []  # (start_index, lines)
+        i = 0
+        while i < len(hunk_lines):
+            line = hunk_lines[i]
+            if line.startswith("@@"):
+                m = re.search(r"@@ -\d+(?:[,.]\d+)? \+(\d+)(?:[,.]\d+)? @@", line)
+                if not m:
+                    return text, f"bad hunk header in {rel_path}: {line!r}"
+                start = int(m.group(1)) - 1  # 0-based
+                hunk: list[str] = []
+                i += 1
+                while i < len(hunk_lines) and not hunk_lines[i].startswith("@@"):
+                    hunk.append(hunk_lines[i])
+                    i += 1
+                hunks.append((start, hunk))
+            else:
+                i += 1
+        if not hunks:
+            return text, f"no @@ hunks found for {rel_path}."
+        result = lines[:]
+        # Apply hunks in reverse order so line indices stay valid
+        for start, hunk in sorted(hunks, key=lambda h: h[0], reverse=True):
+            new_block: list[str] = []
+            remove_count = 0
+            for hline in hunk:
+                if hline.startswith("-"):
+                    remove_count += 1
+                elif hline.startswith("+"):
+                    new_block.append(hline[1:])
+                elif hline.startswith(" ") or hline == "":
+                    new_block.append(hline[1:] if hline else "")
+                elif hline.startswith("\\"):
+                    pass  # "\ No newline at end of file" marker
+                else:
+                    return text, f"bad hunk line in {rel_path}: {hline!r}"
+            # Validate context + removed lines match original
+            for k, hline in enumerate(hunk):
+                if hline.startswith(" ") or hline.startswith("-"):
+                    orig_line = hline[1:] if hline else ""
+                    if start + k >= len(result):
+                        return text, f"hunk goes past end of file in {rel_path}."
+                    if result[start + k] != orig_line:
+                        return text, (f"hunk context mismatch in {rel_path} at line "
+                                      f"{start + k + 1}: expected "
+                                      f"{result[start + k]!r}, got {orig_line!r}.")
+            result[start:start + remove_count] = new_block
+        trailing = "\n" if (text.endswith("\n") or not text) else ""
+        return "\n".join(result) + trailing, None
+
     # -- shell / network ---------------------------------------------------------------
     def _tool_bash(self, args):
         command = args.get("command", "")
@@ -503,6 +693,74 @@ class ToolRunner:
         status = f"exit code {proc.returncode}"
         return _truncate(f"$ {command}\n{status}\n{body.strip()}"), {"exit_code": proc.returncode}
 
+    def _tool_bash_run(self, args):
+        """Start a command in the background, return a job id immediately."""
+        command = args.get("command", "")
+        job_id = "job_" + uuid.uuid4().hex[:8]
+        entry: dict = {
+            "id": job_id, "command": command, "proc": None,
+            "read": 0, "exit_code": None, "done": False,
+            "output_file": self.workspace / ".nova" / "jobs" / (job_id + ".log"),
+        }
+        entry["output_file"].parent.mkdir(parents=True, exist_ok=True)
+        fh = open(entry["output_file"], "wb")
+        try:
+            proc = subprocess.Popen(
+                command, shell=True, cwd=str(self.workspace),
+                stdout=fh, stderr=subprocess.STDOUT,
+                env={**os.environ, "TERM": "dumb", "NO_COLOR": "1"})
+        except OSError as exc:
+            fh.close()
+            raise ToolError(f"could not start background command: {exc}")
+        entry["proc"] = proc
+        entry["fh"] = fh
+        def _waiter():
+            proc.wait()
+            try:
+                fh.close()
+            except OSError:
+                pass
+            entry["done"] = True
+            entry["exit_code"] = proc.returncode
+        entry["thread"] = threading.Thread(target=_waiter, daemon=True)
+        entry["thread"].start()
+        with self._job_lock:
+            self._jobs[job_id] = entry
+        return (f"started background job {job_id} for: {command}\n"
+                "call bash_poll with this job_id to check progress."), {}
+
+    def _tool_bash_poll(self, args):
+        job_id = args.get("job_id", "")
+        wait = float(args.get("timeout") or 10)
+        with self._job_lock:
+            entry = self._jobs.get(job_id)
+        if entry is None:
+            raise ToolError(f"unknown job id: {job_id}. Start one with bash_run.")
+        # wait up to 'wait' seconds for completion
+        proc = entry["proc"]
+        deadline = time.time() + wait
+        while time.time() < deadline and not entry["done"]:
+            time.sleep(0.2)
+        # read new bytes since last read
+        try:
+            size = entry["output_file"].stat().st_size
+        except OSError:
+            size = 0
+        with open(entry["output_file"], "rb") as f:
+            f.seek(entry["read"])
+            chunk = f.read(size - entry["read"])
+            entry["read"] = size
+        new_text = chunk.decode("utf-8", "replace")
+        still = not entry["done"]
+        lines = [f"job {job_id}: {'running' if still else 'finished'}"]
+        if entry["exit_code"] is not None:
+            lines.append(f"exit code: {entry['exit_code']}")
+        if new_text:
+            lines.append(_truncate(new_text.strip(), 12000))
+        else:
+            lines.append("(no new output)")
+        return "\n".join(lines), {"running": still, "exit_code": entry["exit_code"]}
+
     def _tool_fetch_url(self, args):
         url = args["url"]
         max_chars = int(args.get("max_chars") or 8000)
@@ -517,3 +775,102 @@ class ToolRunner:
         text = re.sub(r"[ \t]+", " ", text)
         text = re.sub(r"\n\s*\n+", "\n\n", text)
         return _truncate(text.strip(), max_chars), {}
+
+    def _tool_web_search(self, args):
+        """Search via DuckDuckGo HTML (no API key). Pure stdlib."""
+        query = args.get("query", "").strip()
+        if not query:
+            raise ToolError("web_search needs a query.")
+        max_results = int(args.get("max_results") or 5)
+        params = urllib.parse.urlencode({"q": query, "kl": "us-en"})
+        url = f"https://html.duckduckgo.com/html/?{params}"
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (compatible; NovaCode/0.1)",
+            "Accept": "text/html"})
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                html = resp.read(400_000).decode("utf-8", "replace")
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+            raise ToolError(f"web search failed for {query!r}: {exc}")
+        results = self._parse_ddg(html, max_results)
+        if not results:
+            return f"No results found for: {query}", {}
+        lines = [f"Search results for: {query}"]
+        for i, r in enumerate(results, 1):
+            lines.append(f"\n{i}. {r['title']}")
+            lines.append(f"   {r['url']}")
+            if r.get("snippet"):
+                lines.append(f"   {r['snippet']}")
+        return "\n".join(lines), {}
+
+    @staticmethod
+    def _parse_ddg(html: str, max_results: int) -> list[dict]:
+        """Parse DuckDuckGo HTML results."""
+        results = []
+        # result blocks: <a class="result__a" href="...">title</a> ... <a class="result__snippet"...>snippet</a>
+        blocks = re.split(r'<a[^>]+class="result__a"', html)
+        for block in blocks[1:]:
+            if len(results) >= max_results:
+                break
+            m_title = re.search(r">(.*?)</a>", block, re.S)
+            m_url = re.search(r'href="([^"]+)"', block)
+            title = re.sub(r"<[^>]+>", "", m_title.group(1)).strip() if m_title else ""
+            url = m_url.group(1) if m_url else ""
+            # DDG wraps urls in a redirect; decode
+            if "uddg=" in url:
+                url = urllib.parse.unquote(url.split("uddg=")[1].split("&")[0])
+            # snippet: next result__snippet anchor
+            m_snip = re.search(
+                r'class="result__snippet"[^>]*>(.*?)</a>', block, re.S)
+            snippet = re.sub(r"<[^>]+>", "", m_snip.group(1)).strip() if m_snip else ""
+            if title and url:
+                results.append({"title": title, "url": url, "snippet": snippet})
+        return results
+
+    # -- notebook (.ipynb) tools ------------------------------------------------------
+    def _load_nb(self, path: Path) -> dict:
+        try:
+            nb = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            raise ToolError(f"could not read notebook {path}: {exc}")
+        if not isinstance(nb, dict) or "cells" not in nb:
+            raise ToolError(f"{path} is not a valid .ipynb notebook.")
+        return nb
+
+    def _save_nb(self, path: Path, nb: dict):
+        path.write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding="utf-8")
+
+    def _tool_read_notebook(self, args):
+        target = self._resolve(args["path"])
+        if not target.exists():
+            raise ToolError(f"notebook not found: {args['path']}")
+        if target.suffix.lower() != ".ipynb":
+            raise ToolError(f"{args['path']} is not a .ipynb notebook.")
+        nb = self._load_nb(target)
+        lines = [f"Notebook: {args['path']}  (nbformat {nb.get('nbformat', '?')})"]
+        for i, cell in enumerate(nb.get("cells", [])):
+            ctype = cell.get("cell_type", "?")
+            src = cell.get("source", "")
+            if isinstance(src, list):
+                src = "".join(src)
+            first = src.strip().splitlines()[0] if src.strip() else "(empty)"
+            lines.append(f"\n[{i}] {ctype}: {first[:80]}")
+            if ctype == "code" and cell.get("outputs"):
+                lines.append(f"    outputs: {len(cell['outputs'])}")
+        return "\n".join(lines), {}
+
+    def _tool_edit_notebook(self, args):
+        target = self._resolve(args["path"])
+        if not target.exists():
+            raise ToolError(f"notebook not found: {args['path']}")
+        if target.suffix.lower() != ".ipynb":
+            raise ToolError(f"{args['path']} is not a .ipynb notebook.")
+        nb = self._load_nb(target)
+        cells = nb.get("cells", [])
+        idx = int(args["cell_index"])
+        if not 0 <= idx < len(cells):
+            raise ToolError(f"cell_index {idx} out of range (0..{len(cells) - 1}).")
+        self._snapshot(target)
+        cells[idx]["source"] = args.get("new_source", "")
+        self._save_nb(target, nb)
+        return f"Updated cell {idx} of {args['path']}.", {}
