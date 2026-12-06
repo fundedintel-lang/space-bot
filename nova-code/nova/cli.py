@@ -311,11 +311,40 @@ def handle_command(agent: Agent, ui: UI, raw: str) -> bool:
             for name, s in sorted(agent.skills.skills.items()):
                 ui.println(f"  • {name} — {s.description}")
             ui.println(ui.dim("  the model activates them automatically via the skill tool"))
+    elif cmd == "/theme":
+        from nova.themes import available
+        if args:
+            name = args[0]
+            if name in available():
+                cfg.theme = name
+                ui.set_theme(name)
+                ui.success(f"theme → {name}")
+            else:
+                ui.error(f"unknown theme '{name}'. Available: {', '.join(available())}")
+        else:
+            ui.println(f"  current theme: {cfg.theme}")
+            ui.println(ui.dim("  available: " + ", ".join(available())))
+    elif cmd == "/style":
+        valid = ("default", "concise", "full", "json")
+        if args and args[0] in valid:
+            cfg.output_style = args[0]
+            agent.refresh_system_prompt()
+            ui.success(f"output style → {args[0]} (applies to next turn)")
+        else:
+            ui.println(f"  current style: {cfg.output_style}")
+            ui.println(ui.dim("  available: " + ", ".join(valid)))
     elif cmd == "/init":
         cmd_init(cfg.workspace, ui)
         agent.refresh_system_prompt()
     elif cmd == "/doctor":
         cmd_doctor(cfg, ui)
+    elif cmd.startswith("/") and cmd[1:].split(" ")[0] in agent.custom_commands:
+        # Custom slash command: substitute args and run as a task.
+        cname = cmd[1:].split(" ")[0]
+        custom = agent.custom_commands[cname]
+        task = custom.render(args)
+        ui.println(ui.dim(f"/{cname} — {custom.description}"))
+        agent.run_turn(task)
     else:
         ui.error(f"unknown command {cmd} — try /help")
     return False
@@ -393,6 +422,7 @@ def chat(args) -> int:
             use_tui = False
     agent = build_agent(args, ui, interactive=(interactive_tty and not task) or bool(tui_adapter))
     cfg = agent.config
+    ui.set_theme(cfg.theme)
 
     for att in agent.pending_attachments:
         if not att.exists():
@@ -519,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg.model = a.model
         if a.base_url:
             cfg.base_url = a.base_url
-        ui = UI(color=not a.no_color)
+        ui = UI(color=not a.no_color, theme=cfg.theme)
         if sub == "init":
             return cmd_init(workspace, ui)
         if sub == "doctor":

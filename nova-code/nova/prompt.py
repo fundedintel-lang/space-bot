@@ -96,9 +96,13 @@ You help by reading code, editing files, running commands, and verifying your ow
   reasonable choice and note it.
 
 ## Tools
-You have: list_files, read_file, write_file, edit_file, bash, grep, glob,
-todo_write, git_status, git_diff, fetch_url. Use them — don't describe code
-you could just read, and don't claim you ran something you didn't.
+You have a rich toolset: list_files, read_file, write_file, edit_file
+(multi-edit), apply_patch (multi-file diffs), bash, bash_run/bash_poll
+(background), grep, glob, todo_write, git_status, git_diff, git_commit,
+git_checkout, git_branch, git_log, git_stash, fetch_url, web_search,
+read_notebook, edit_notebook, memory_read, memory_write, skill, task
+(sub-agents). Use them — don't describe code you could just read, and don't
+claim you ran something you didn't.
 
 ## Style
 - Answer like a sharp senior dev: concise, concrete, no fluff or praise-padding.
@@ -108,16 +112,52 @@ you could just read, and don't claim you ran something you didn't.
 """
 
 
-def build_system_prompt(workspace: Path, mode: str = "ask") -> str:
+OUTPUT_STYLES: dict[str, str] = {
+    "default": "",
+    "concise": (
+        "\n## Output style: CONCISE\n"
+        "Be maximally terse. Lead with the answer or the change. Skip "
+        "preamble, summaries of what you did, and explanations unless the "
+        "user asked for them. One line per point."),
+    "full": (
+        "\n## Output style: FULL\n"
+        "Give thorough, well-structured answers. Explain reasoning, show "
+        "context, and include verification details. Use clear section "
+        "headings when the answer has multiple parts."),
+    "json": (
+        "\n## Output style: JSON\n"
+        "When reporting results, structure them as valid JSON. Use a "
+        "top-level object with clear keys (e.g. {changed, verification, "
+        "notes}). Keep prose minimal. If the task is pure code work with no "
+        "report to give, a brief plain-text note is fine."),
+}
+
+
+def build_system_prompt(workspace: Path, mode: str = "ask",
+                        output_style: str = "default") -> str:
     ctx = project_context(workspace)
     mode_note = {
         "plan": "\n## Current mode: PLAN (read-only)\nYou may only read/explore. Propose changes in text; do not attempt writes — they will be denied.\n",
         "auto": "\n## Current mode: AUTO\nFile edits are pre-approved. Shell commands still need user approval.\n",
         "bypass": "\n## Current mode: BYPASS\nAll tools are pre-approved. Be extra careful with destructive shell commands.\n",
     }.get(mode, "")
+    mem_note = ""
+    from nova.memory import load_memory
+    mem = load_memory(workspace)
+    if mem:
+        preview = mem.strip()[:1500]
+        mem_note = (
+            "\n## Persistent memory\n"
+            f"This workspace has a memory file (.nova/memory.md). Consult it with "
+            "memory_read and update it with memory_write when you learn durable "
+            "facts worth keeping. Current contents (truncated):\n"
+            + preview)
+    style_note = OUTPUT_STYLES.get(output_style, "")
     return (
         BASE_PROMPT
+        + style_note
         + mode_note
         + f"\n## Workspace\nWorking directory: {workspace}\n"
         + (f"\n{ctx}\n" if ctx else "")
+        + mem_note
     )

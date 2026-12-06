@@ -83,6 +83,13 @@ nova --attach screenshot.png -p "is screenshot me kya problem hai"  # image atta
 | **Sub-agents** | `task` tool — bade task ko chhote independent agents me bato. Ek step me multiple task calls **parallel** chalte hain, sub-agent apna summary de deta hai |
 | **Parallel tool execution** | Ek turn me independent tool calls ek saath chale — reads, greps, sub-agents sab parallel. Same-file writes auto-serialise (safe). Agent loop 10x faster |
 | **Skills** | Claude Code-style SKILL.md bundles — reusable instruction sets. Discovered from `~/.config/nova/skills/` + `<project>/.nova/skills/`. Model activates them via the `skill` tool. `nova skills` lists them. Bundled: `code-review`, `debug-test` |
+| **Hooks** | Claude Code-style automation on tool events: `PreToolUse` (can block), `PostToolUse`, `SessionStart`, `SessionEnd`. Configure in `.nova/hooks.json`. Run linters, formatters, guardrails transparently |
+| **Permission rules** | Persistent `allowed_tools` / `denied_tools` in config — deny always wins, allow never asks. Claude Code's settings.allowedTools/deniedTools |
+| **Git workflow** | Full git: status, diff, **commit**, **checkout**, **branch**, **log**, **stash** — not just read-only |
+| **Memory** | Cross-session persistent notes in `.nova/memory.md`. `memory_read`/`memory_write` tools. Auto-loaded into context |
+| **Custom commands** | User-defined slash commands in `.nova/commands/<name>.md` with frontmatter + `$1` args. `/review $1` style |
+| **Output styles** | `default` | `concise` | `full` | `json` — `/style <name>` or config. Controls answer formatting |
+| **Themes** | `default` | `dark` | `light` | `mono` — `/theme <name>` or config. Role-based ANSI colors |
 | **Full TUI** | `nova --tui` — curses-based full-screen UI: scrollable transcript, live streaming, tool calls, permission prompts (`y`/`n`/`a`), status bar, keyboard navigation |
 | **Attach** | Image (vision models ke liye base64) + text files attach karo — `--attach` flag ya `/attach`. 10MB limit, binary files safely skip ho jati hain |
 | **Voice input** | `/voice` ya `nova voice` — mic se record, provider ke `/audio/transcriptions` se text, phir agent chalu |
@@ -207,6 +214,10 @@ provider = "ollama"
 model = "qwen2.5-coder:7b"
 mode = "ask"
 max_turns = 40
+output_style = "default"   # default | concise | full | json
+theme = "default"          # default | dark | light | mono
+allowed_tools = ["read_file", "grep"]   # never ask
+denied_tools = ["bash_run"]              # always blocked
 
 # MCP servers (optional)
 [mcp_servers.filesystem]
@@ -244,10 +255,15 @@ nova-code/
 │   ├── cli.py          entry point, REPL, slash commands, TUI launch, doctor/models/init/mcp/voice/skills
 │   ├── agent.py        ★ agent loop: parallel tool execution, sub-agents, attach, skills, cancel
 │   ├── providers.py    ek OpenAI-compatible client sab backends ke liye (SSE streaming, audio)
-│   ├── tools.py        19 tools, sandbox, checkpoints/rewind/undo, apply_patch, bg-bash
+│   ├── tools.py        25 tools, sandbox, checkpoints/rewind/undo, apply_patch, bg-bash,
+│   │                   git workflow, memory tools
 │   ├── mcp.py          MCP client — stdio JSON-RPC, mcp__server__tool dispatch
-│   ├── permissions.py  plan/ask/auto/bypass gate, MCP read-only hints
+│   ├── permissions.py  plan/ask/auto/bypass gate, allow/deny rules, MCP hints
 │   ├── skills.py       SKILL.md discovery + activation
+│   ├── commands.py     custom slash commands (.md with frontmatter)
+│   ├── hooks.py        pre/post tool hooks (block + automate)
+│   ├── memory.py       cross-session persistent memory
+│   ├── themes.py       color themes
 │   ├── api.py          headless library API (Nova.run / Nova.stream)
 │   ├── prompt.py       system prompt + project context (AGENT.md, git, tree)
 │   ├── session.py      history, compaction, save/resume, attachments
@@ -256,9 +272,10 @@ nova-code/
 │   ├── config.py       presets + TOML/env config
 │   └── ui.py           spinner, streaming, diffs, permission prompts
 ├── skills/             bundled skills: code-review, debug-test
-├── tests/              69 tests — tools, agent loop, providers HTTP, MCP (real subprocess),
+├── tests/              95 tests — tools, agent loop, providers HTTP, MCP (real subprocess),
 │                       sub-agents (parallel), rewind, attach, voice, TUI (pty),
-│                       apply_patch, background bash, notebook, skills, headless API
+│                       apply_patch, bg-bash, notebook, skills, headless API,
+│                       hooks, permission rules, git, memory, commands, themes
 └── pyproject.toml      zero dependencies, `nova` console script
 ```
 
@@ -266,7 +283,7 @@ nova-code/
 
 ```bash
 cd nova-code
-python3 -m unittest discover -s tests -v    # 69 tests, sab offline (fake server/stub)
+python3 -m unittest discover -s tests -v    # 95 tests, sab offline (fake server/stub)
 ```
 
 Tests me ek fake OpenAI-compatible server + ek real MCP stdio server subprocess

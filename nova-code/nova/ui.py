@@ -15,27 +15,37 @@ _FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
 class UI:
-    def __init__(self, color: bool | None = None, stream: bool = True):
+    def __init__(self, color: bool | None = None, stream: bool = True,
+                 theme: str = "default"):
         if color is None:
             color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
         self.color = color
         self.stream = stream          # stream tokens live (REPL) vs print final (pipe)
+        from nova.themes import apply_theme
+        self._theme = apply_theme(color, theme)
         self._spinner_stop = threading.Event()
         self._spinner_thread: threading.Thread | None = None
         self._in_stream = False
         self._print_lock = threading.Lock()   # parallel sub-agents print safely
 
+    def set_theme(self, theme: str):
+        from nova.themes import apply_theme
+        self._theme = apply_theme(self.color, theme)
+
     # -- paint helpers ---------------------------------------------------------
     def _c(self, code: str, text: str) -> str:
-        return f"\033[{code}m{text}\033[0m" if self.color else text
+        return f"\033[{code}m{text}\033[0m" if (self.color and code) else text
 
-    def bold(self, t): return self._c("1", t)
-    def dim(self, t): return self._c("2", t)
-    def red(self, t): return self._c("31", t)
-    def green(self, t): return self._c("32", t)
-    def yellow(self, t): return self._c("33", t)
-    def cyan(self, t): return self._c("36", t)
-    def magenta(self, t): return self._c("35", t)
+    def _role(self, role: str):
+        return self._theme.get(role, "")
+
+    def bold(self, t): return self._c(self._role("bold"), t)
+    def dim(self, t): return self._c(self._role("dim"), t)
+    def red(self, t): return self._c(self._role("error"), t)
+    def green(self, t): return self._c(self._role("success"), t)
+    def yellow(self, t): return self._c(self._role("warn"), t)
+    def cyan(self, t): return self._c(self._role("tool"), t)
+    def magenta(self, t): return self._c(self._role("header"), t)
 
     def println(self, text: str = "", *, file=None):
         with self._print_lock:

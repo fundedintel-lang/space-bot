@@ -176,11 +176,51 @@ TOOL_DEFS: list[dict] = [
     _schema("git_status",
             "Shortcut for `git status --short --branch` in the workspace.",
             {}, []),
+    _schema("git_commit",
+            "Stage files (if paths given) and create a git commit with the "
+            "given message. Returns the commit output.",
+            {"message": {"type": "string", "description": "Commit message"},
+             "paths": {"type": "array", "items": {"type": "string"},
+                       "description": "Files to stage (default: all staged)"}},
+            ["message"]),
+    _schema("git_checkout",
+            "Checkout a branch, or restore a file to its committed state.",
+            {"branch": {"type": "string", "description": "Branch name"},
+             "path": {"type": "string", "description": "Restore a single file"},
+             "new_branch": {"type": "boolean", "description": "Create branch if missing"}},
+            []),
+    _schema("git_branch",
+            "List branches, or create/delete a branch.",
+            {"name": {"type": "string"},
+             "delete": {"type": "boolean", "description": "Delete the branch"},
+             "current": {"type": "boolean", "description": "Mark current branch"}},
+            []),
+    _schema("git_log",
+            "Show recent commit history.",
+            {"count": {"type": "integer", "description": "Number of commits (default 10)"}},
+            []),
+    _schema("git_stash",
+            "Stash or pop working-tree changes.",
+            {"action": {"type": "string", "enum": ["push", "pop", "list"]}},
+            []),
     _schema("git_diff",
             "Shortcut for `git diff` (optionally staged, optionally one path).",
             {"staged": {"type": "boolean"},
              "path": {"type": "string"}},
             []),
+    _schema("memory_read",
+            "Read the persistent memory file (.nova/memory.md) for this "
+            "workspace. Use to recall facts, preferences, or decisions from "
+            "earlier sessions.",
+            {},
+            []),
+    _schema("memory_write",
+            "Write a note to persistent memory so it survives across "
+            "sessions. Pass a section name to update a specific section, "
+            "or omit it to append a dated entry.",
+            {"text": {"type": "string", "description": "The note to remember"},
+             "section": {"type": "string", "description": "Optional section heading to update"}},
+            ["text"]),
     _schema("fetch_url",
             "Fetch a URL and return its text content (truncated). "
             "Useful for docs/errors. Does not execute JavaScript.",
@@ -487,6 +527,61 @@ class ToolRunner:
             cmd.append(str(self._resolve(args["path"])))
         return self._run_git(cmd)
 
+    def _tool_git_commit(self, args):
+        msg = args.get("message", "")
+        if not msg.strip():
+            raise ToolError("git_commit needs a message.")
+        paths = args.get("paths")
+        if paths:
+            for pth in paths:
+                self._run_git_proc(["add", "--", str(self._resolve(pth))])
+        proc = self._run_git_proc(["commit", "-m", msg])
+        out = (proc.stdout or "") + (proc.stderr or "")
+        return _truncate(out.strip() or "(no changes to commit)"), {"exit_code": proc.returncode}
+
+    def _tool_git_checkout(self, args):
+        if args.get("path"):
+            return self._run_git(["checkout", "--", str(self._resolve(args["path"]))])
+        branch = args.get("branch", "")
+        if not branch:
+            raise ToolError("git_checkout needs 'branch' or 'path'.")
+        if args.get("new_branch"):
+            return self._run_git(["checkout", "-b", branch])
+        return self._run_git(["checkout", branch])
+
+    def _tool_git_branch(self, args):
+        if args.get("delete"):
+            name = args.get("name", "")
+            if not name:
+                raise ToolError("git_branch delete needs 'name'.")
+            return self._run_git(["branch", "-d", name])
+        if args.get("name") and not args.get("delete"):
+            return self._run_git(["branch", args["name"]])
+        out, _ = self._run_git(["branch", "-a", "--verbose"])
+        return out, {}
+
+    def _tool_git_log(self, args):
+        count = int(args.get("count") or 10)
+        return self._run_git(["log", "--oneline", f"-{count}"])
+
+    def _tool_git_stash(self, args):
+        action = args.get("action", "list")
+        if action == "push":
+            return self._run_git(["stash", "push"])
+        if action == "pop":
+            return self._run_git(["stash", "pop"])
+        return self._run_git(["stash", "list"])
+
+    def _tool_memory_read(self, args):
+        from nova.memory import Memory
+        return Memory(self.workspace).read(), {}
+
+    def _tool_memory_write(self, args):
+        from nova.memory import Memory
+        text = args.get("text", "")
+        section = args.get("section")
+        return Memory(self.workspace).write(text, section), {}
+
     def _run_git(self, cmd):
         try:
             proc = subprocess.run(
@@ -499,6 +594,18 @@ class ToolRunner:
             raise ToolError("git command timed out.")
         out = (proc.stdout or "") + (proc.stderr or "")
         return _truncate(out.strip() or "(clean / no output)"), {}
+
+    def _run_git_proc(self, cmd):
+        import subprocess as _sp
+        try:
+            return _sp.run(
+                ["git", "-C", str(self.workspace), *cmd],
+                capture_output=True, text=True, timeout=30,
+                encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            raise ToolError("git is not installed or not on PATH.")
+        except _sp.TimeoutExpired:
+            raise ToolError("git command timed out.")
 
     # -- write tools ------------------------------------------------------------------
     def _tool_write_file(self, args):

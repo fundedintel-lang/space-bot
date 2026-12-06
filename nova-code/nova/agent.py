@@ -215,7 +215,16 @@ class Agent:
             mode=config.mode,
             confirmer=confirmer if confirmer is not None
             else (ui.confirm if ui else None),
-            lock=self._confirm_lock)
+            lock=self._confirm_lock,
+            allowed_tools=set(config.allowed_tools),
+            denied_tools=set(config.denied_tools))
+
+        # Hooks: automation on tool/session events (Claude Code style).
+        from nova.hooks import HookRunner
+        self.hooks = HookRunner(
+            config.workspace,
+            on_note=lambda text: (self.ui and self.ui.println(
+                self.ui.dim(text))) if self.ui else None)
 
         # MCP: sub-agents share the parent's manager (one connection each).
         if _mcp_manager is not None:
@@ -237,12 +246,16 @@ class Agent:
             mcp_manager=self.mcp if self.mcp.connected else None)
         self.session = Session(
             config.workspace,
-            build_system_prompt(config.workspace, config.mode))
+            build_system_prompt(config.workspace, config.mode,
+                              config.output_style))
         # Skills: discover + inject catalog into the system prompt.
         from nova.skills import SkillCatalog
         self.skills = SkillCatalog()
         self.skills.discover(config.workspace)
         self._refresh_skills_prompt()
+        # Custom slash commands: discover + inject catalog.
+        from nova.commands import load_commands
+        self.custom_commands = load_commands(config.workspace)
         self.subagent_factory = subagent_factory or (
             None if _is_subagent else self._default_subagent)
         self.tools = self._build_tools()
@@ -271,7 +284,8 @@ class Agent:
 
     # -- context ---------------------------------------------------------------
     def refresh_system_prompt(self):
-        fresh = build_system_prompt(self.config.workspace, self.config.mode)
+        fresh = build_system_prompt(self.config.workspace, self.config.mode,
+                                    self.config.output_style)
         if self.session.messages and self.session.messages[0]["role"] == "system":
             self.session.messages[0]["content"] = fresh
         else:
@@ -458,6 +472,15 @@ class Agent:
         if self.ui:
             self.ui.tool_call(name, summary)
 
+        # PreToolUse hooks can block the call before anything runs.
+        if hasattr(self, "hooks"):
+            _file_arg = str(args.get("path") or args.get("command") or "")
+            pre = self.hooks.fire("PreToolUse", tool=name, summary=summary,
+                                  file=_file_arg)
+            if pre.blocked:
+                return (f"Blocked by a PreToolUse hook: {pre.block_reason}. "
+                        "Do not retry; explain to the user."), {}
+
         if name == "skill":
             if self.is_subagent or not hasattr(self, "skills"):
                 return ("Skills are not available in this context."), {}
@@ -500,6 +523,11 @@ class Agent:
             result, meta = f"tool '{name}' failed: {exc}", {}
         if self.ui:
             self.ui.tool_result(name, result, meta)
+        # PostToolUse hooks run after the call; their notes are visible to us.
+        if hasattr(self, "hooks"):
+            _file_arg = str(args.get("path") or args.get("command") or "")
+            self.hooks.fire("PostToolUse", tool=name, summary=summary,
+                            file=_file_arg, result=result)
         return result, meta
 
     # -- helpers -----------------------------------------------------------------------

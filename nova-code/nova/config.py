@@ -135,6 +135,16 @@ class Config:
     allow_outside_workspace: bool = False
     workspace: Path = field(default_factory=lambda: Path.cwd())
 
+    # -- permissions (persistent allow/deny rules, Claude Code style) --------
+    allowed_tools: list[str] = field(default_factory=list)   # never ask
+    denied_tools: list[str] = field(default_factory=list)    # always blocked
+
+    # -- output style: default | concise | full | json ------------------------
+    output_style: str = "default"
+
+    # -- theme: default | dark | light | mono ------------------------------
+    theme: str = "default"
+
     # -- derived ------------------------------------------------------------
     @property
     def preset(self) -> Preset:
@@ -193,9 +203,14 @@ def _apply(cfg: Config, data: dict) -> None:
     for key in (
         "provider", "model", "base_url", "api_key", "mode",
         "temperature", "bash_timeout", "allow_outside_workspace",
+        "output_style", "theme",
     ):
         if key in data and data[key] not in (None, ""):
             setattr(cfg, key, data[key])
+    if isinstance(data.get("allowed_tools"), list):
+        cfg.allowed_tools = [str(x) for x in data["allowed_tools"]]
+    if isinstance(data.get("denied_tools"), list):
+        cfg.denied_tools = [str(x) for x in data["denied_tools"]]
     if "max_turns" in data:
         try:
             cfg.max_turns = int(data["max_turns"])

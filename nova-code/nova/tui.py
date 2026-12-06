@@ -50,6 +50,10 @@ class TUIAdapter:
         self._stream_open = False
         self.color = True
 
+    def set_theme(self, theme: str):
+        """No-op for TUI (curses handles its own colors); accepted for API parity."""
+        return None
+
     # -- helpers used by cli.handle_command etc. --------------------------------
     def println(self, text: str = "", **_kw):
         for line in str(text).splitlines() or [""]:

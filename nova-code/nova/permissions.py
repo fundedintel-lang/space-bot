@@ -37,16 +37,26 @@ Confirmer = Callable[[str, str], object]  # (tool_name, summary) -> bool | "alwa
 class PermissionManager:
     def __init__(self, mode: str = "ask", confirmer: Confirmer | None = None,
                  lock: threading.Lock | None = None,
-                 readonly_dynamic: set[str] | None = None):
+                 readonly_dynamic: set[str] | None = None,
+                 allowed_tools: set[str] | None = None,
+                 denied_tools: set[str] | None = None):
         self.mode = mode
         self.confirmer = confirmer
         self.lock = lock or threading.Lock()
         self.readonly_dynamic = readonly_dynamic if readonly_dynamic is not None else set()
         self._always: set[str] = set()
+        # Persistent allow/deny rules (from config settings).
+        # Deny always wins; Allow auto-approves in ask mode.
+        self.allowed_tools = set(allowed_tools or [])
+        self.denied_tools = set(denied_tools or [])
         self.log: list[tuple[str, str, bool]] = []  # (tool, summary, allowed)
 
     # -- policy ---------------------------------------------------------------
     def needs_ask(self, tool: str) -> bool:
+        if tool in self.denied_tools:
+            return False  # handled as hard-deny in check()
+        if tool in self.allowed_tools:
+            return False  # persistent allow: never ask
         if tool in READ_TOOLS or tool in ALWAYS_OK or tool in self.readonly_dynamic:
             return False
         if tool in self._always:
@@ -64,6 +74,8 @@ class PermissionManager:
         return self.mode == "ask"
 
     def is_hard_denied(self, tool: str) -> bool:
+        if tool in self.denied_tools:
+            return True
         if tool in READ_TOOLS or tool in ALWAYS_OK or tool in self.readonly_dynamic:
             return False
         return self.mode == "plan"
