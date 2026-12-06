@@ -29,6 +29,7 @@ from nova.providers import Provider, ProviderError
 from nova.session import estimate_tokens
 from nova.tools import TOOL_DEFS
 from nova.ui import UI
+from nova.voice import VoiceError, record_and_transcribe
 
 HELP_TEXT = """\
 Commands:
@@ -230,6 +231,71 @@ def handle_command(agent: Agent, ui: UI, raw: str) -> bool:
             ui.error(f"no saved session '{name}' (try /sessions)")
     elif cmd == "/undo":
         ui.println(agent.undo())
+    elif cmd in ("/rewind", "/checkpoints"):
+        checkpoints = agent.runner.list_checkpoints()
+        if args:
+            try:
+                ui.println(agent.runner.restore_checkpoint(args[0]))
+                agent.refresh_system_prompt()
+            except Exception as exc:
+                ui.error(str(exc))
+        elif not checkpoints:
+            ui.println("  (no checkpoints yet — they are created on first write/edit)")
+        else:
+            ui.println(ui.bold("Checkpoints (oldest → newest):"))
+            for i, cp in enumerate(checkpoints, 1):
+                files = ", ".join(cp["files"][:4]) or "(no files)"
+                ui.println(f"  {i}. {cp['name']} — {files}")
+            ui.println(ui.dim("  /rewind <n> restores checkpoint n and discards newer ones"))
+    elif cmd == "/attach":
+        if not args:
+            if agent.pending_attachments:
+                ui.println("  attached to next task: "
+                           + ", ".join(p.name for p in agent.pending_attachments))
+            else:
+                ui.println("  (nothing attached — /attach <path> to add a file or image)")
+        elif args[0] == "clear":
+            agent.pending_attachments = []
+            ui.success("attachments cleared")
+        else:
+            from nova.agent import MAX_ATTACH_BYTES
+            target = Path(args[0]).expanduser()
+            if not target.is_absolute():
+                target = cfg.workspace / target
+            if not target.exists() or not target.is_file():
+                ui.error(f"no such file: {args[0]}")
+            elif target.stat().st_size > MAX_ATTACH_BYTES:
+                ui.error(f"{target.name} is {target.stat().st_size // 1024 // 1024}MB — "
+                         f"over the {MAX_ATTACH_BYTES // 1024 // 1024}MB attach limit")
+            else:
+                agent.pending_attachments.append(target.resolve())
+                ui.success(f"attached {target.name} — it rides along with your next task")
+    elif cmd == "/voice":
+        secs = 8
+        if args and args[0].isdigit():
+            secs = max(1, min(int(args[0]), 120))
+        ui.println(ui.dim(f"🎙 recording {secs}s — speak now…"))
+        try:
+            text = record_and_transcribe(agent.provider, secs)
+        except (VoiceError, ProviderError) as exc:
+            ui.error(str(exc))
+            return False
+        ui.println(f"🎙 {ui.bold(text)}")
+        if ui.confirm("voice task", "run this as your task?"):
+            agent.run_turn(text)
+    elif cmd == "/mcp":
+        if agent.mcp.configs and not agent.mcp.connected:
+            ui.println(ui.dim("connecting MCP servers…"))
+            agent.mcp.connect_all()
+            agent.refresh_tools()
+            agent.permissions.readonly_dynamic = set(agent.mcp.readonly_tools)
+            if agent.mcp.connected:
+                agent.runner.mcp_manager = agent.mcp
+        for line in agent.mcp.status_lines():
+            ui.println(f"  {line}")
+        if agent.mcp.connected:
+            ui.println(ui.dim("  tools are live as mcp__<server>__<tool> — "
+                              "try: /tools"))
     elif cmd == "/init":
         cmd_init(cfg.workspace, ui)
         agent.refresh_system_prompt()
@@ -295,9 +361,28 @@ def chat(args) -> int:
         if piped:
             task = piped
 
+    use_tui = getattr(args, "tui", False) and not task
+    tui_adapter = None
     ui = UI(color=not args.no_color, stream=interactive_tty or bool(task))
-    agent = build_agent(args, ui, interactive=interactive_tty and not task)
+    if use_tui:
+        from nova.tui import TUIAdapter, tui_available
+        if tui_available() and interactive_tty:
+            tui_adapter = TUIAdapter()
+            ui = tui_adapter
+        elif not interactive_tty:
+            ui.warn("--tui needs a real terminal; using the classic REPL")
+            use_tui = False
+        else:
+            ui.warn("--tui unavailable on this platform (Windows needs "
+                    "`pip install windows-curses`); using the classic REPL")
+            use_tui = False
+    agent = build_agent(args, ui, interactive=(interactive_tty and not task) or bool(tui_adapter))
     cfg = agent.config
+
+    for att in agent.pending_attachments:
+        if not att.exists():
+            ui.error(f"attached file not found: {att}")
+            return 2
 
     problems = cfg.validate()
     if problems:
@@ -321,6 +406,12 @@ def chat(args) -> int:
         except OSError:
             pass
         return code
+
+    if tui_adapter is not None:
+        from nova.tui import run_tui
+        code = run_tui(agent, tui_adapter)
+        agent.mcp.close_all()
+        return 0 if code >= 0 else 1
 
     # -- interactive REPL ------------------------------------------------------
     ui.banner(__version__, cfg.provider, cfg.effective_model(), str(cfg.workspace))
@@ -394,13 +485,15 @@ def main(argv: list[str] | None = None) -> int:
         argv = argv[1:]
 
     # standalone subcommands
-    if argv and argv[0] in ("doctor", "models", "init"):
+    if argv and argv[0] in ("doctor", "models", "init", "mcp", "voice"):
         sub, rest = argv[0], argv[1:]
         p = argparse.ArgumentParser(prog=f"nova {sub}")
         p.add_argument("--provider")
         p.add_argument("--model")
         p.add_argument("--base-url")
         p.add_argument("--cwd")
+        p.add_argument("--seconds", type=int, default=8,
+                       help="recording seconds for `nova voice`")
         p.add_argument("--no-color", action="store_true")
         a = p.parse_args(rest)
         workspace = Path(a.cwd).expanduser() if a.cwd else Path.cwd()
@@ -416,6 +509,31 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_init(workspace, ui)
         if sub == "doctor":
             return cmd_doctor(cfg, ui)
+        if sub == "mcp":
+            from nova.mcp import MCPManager
+            mgr = MCPManager.from_workspace(workspace, on_warn=lambda m: ui.warn(m))
+            if not mgr.configs:
+                ui.println("  (no MCP servers configured)")
+                ui.println(ui.dim("  add ~/.config/nova/mcp.json or <project>/.nova/mcp.json:"))
+                ui.println(ui.dim('  {"mcpServers": {"name": {"command": "npx", "args": ["-y", "<pkg>"]}}}'))
+                return 0
+            mgr.connect_all()
+            try:
+                for line in mgr.status_lines():
+                    ui.println(f"  {line}")
+                return 0 if mgr.connected else 1
+            finally:
+                mgr.close_all()
+        if sub == "voice":
+            provider = Provider(cfg)
+            ui.println(ui.dim(f"🎙 recording {a.seconds}s — speak now…"))
+            try:
+                text = record_and_transcribe(provider, a.seconds)
+            except (VoiceError, ProviderError) as exc:
+                ui.error(str(exc))
+                return 1
+            ui.println(text)
+            return 0
         return cmd_models(cfg, ui)
 
     p = argparse.ArgumentParser(
@@ -431,6 +549,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--cwd", help="workspace directory (default: current directory)")
     p.add_argument("--yes", action="store_true",
                    help="pre-approve everything (bypass mode) — for scripts/CI")
+    p.add_argument("--tui", action="store_true",
+                   help="full-screen terminal UI (curses) instead of the classic REPL")
+    p.add_argument("--attach", action="append", metavar="PATH",
+                   help="attach a file/image to the first task (repeatable)")
     p.add_argument("--resume", nargs="?", const="__latest__", metavar="NAME",
                    help="resume a saved session (default: latest)")
     p.add_argument("--continue", dest="continue_", action="store_true",

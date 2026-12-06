@@ -6,13 +6,20 @@ Modes:
   auto    — file edits auto-approved; shell commands still ask.
   bypass  — everything allowed (you own the machine; still logged).
 
+MCP tools (names like ``mcp__server__tool``) are gated like writes unless
+the MCP server declares them read-only (``readOnlyHint`` annotation), in
+which case they pass like reads. The ``task`` (sub-agent) tool itself is
+always allowed through — the sub-agent's own actions are gated inside it.
+
 A "confirmer" callback (UI) is called for gated actions and must return
 True/False. Confirmers can also return "always" to allow that tool for the
-rest of the session.
+rest of the session. A shared lock serialises confirmer calls so parallel
+sub-agents / MCP calls never fight over the terminal prompt.
 """
 
 from __future__ import annotations
 
+import threading
 from typing import Callable
 
 READ_TOOLS = {
@@ -21,20 +28,25 @@ READ_TOOLS = {
 WRITE_TOOLS = {"write_file", "edit_file"}
 SHELL_TOOLS = {"bash"}
 NET_TOOLS = {"fetch_url"}
+ALWAYS_OK = {"todo_write", "task"}
 
 Confirmer = Callable[[str, str], object]  # (tool_name, summary) -> bool | "always"
 
 
 class PermissionManager:
-    def __init__(self, mode: str = "ask", confirmer: Confirmer | None = None):
+    def __init__(self, mode: str = "ask", confirmer: Confirmer | None = None,
+                 lock: threading.Lock | None = None,
+                 readonly_dynamic: set[str] | None = None):
         self.mode = mode
         self.confirmer = confirmer
+        self.lock = lock or threading.Lock()
+        self.readonly_dynamic = readonly_dynamic if readonly_dynamic is not None else set()
         self._always: set[str] = set()
         self.log: list[tuple[str, str, bool]] = []  # (tool, summary, allowed)
 
     # -- policy ---------------------------------------------------------------
     def needs_ask(self, tool: str) -> bool:
-        if tool in READ_TOOLS or tool == "todo_write":
+        if tool in READ_TOOLS or tool in ALWAYS_OK or tool in self.readonly_dynamic:
             return False
         if tool in self._always:
             return False
@@ -42,6 +54,8 @@ class PermissionManager:
             return False
         if self.mode == "plan":
             return True  # handled as hard-deny in check()
+        if tool.startswith("mcp__"):
+            return self.mode in ("ask", "auto")
         if tool in WRITE_TOOLS:
             return self.mode == "ask"
         if tool in SHELL_TOOLS or tool in NET_TOOLS:
@@ -49,7 +63,9 @@ class PermissionManager:
         return self.mode == "ask"
 
     def is_hard_denied(self, tool: str) -> bool:
-        return self.mode == "plan" and tool not in READ_TOOLS and tool != "todo_write"
+        if tool in READ_TOOLS or tool in ALWAYS_OK or tool in self.readonly_dynamic:
+            return False
+        return self.mode == "plan"
 
     # -- decision ---------------------------------------------------------------
     def check(self, tool: str, summary: str) -> bool:
@@ -63,7 +79,8 @@ class PermissionManager:
             # Non-interactive without a confirmer: deny gated actions safely.
             self.log.append((tool, summary, False))
             return False
-        answer = self.confirmer(tool, summary)
+        with self.lock:
+            answer = self.confirmer(tool, summary)
         allowed = answer is True or answer == "always"
         if answer == "always":
             self._always.add(tool)

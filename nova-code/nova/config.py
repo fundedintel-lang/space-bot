@@ -130,6 +130,7 @@ class Config:
     mode: str = "ask"            # ask | auto | plan | bypass
     max_turns: int = 40          # tool-loop iterations per user task
     temperature: float = 0.2
+    audio_model: str = "whisper-1"  # for /voice transcription (provider-dependent)
     bash_timeout: int = 120      # seconds
     allow_outside_workspace: bool = False
     workspace: Path = field(default_factory=lambda: Path.cwd())
@@ -225,6 +226,8 @@ def load_config(workspace: Path | None = None) -> Config:
     for env_name, attr in env_map.items():
         if os.environ.get(env_name):
             setattr(cfg, attr, os.environ[env_name])
+    if os.environ.get("NOVA_AUDIO_MODEL"):
+        cfg.audio_model = os.environ["NOVA_AUDIO_MODEL"]
     if os.environ.get("NOVA_MAX_TURNS"):
         try:
             cfg.max_turns = int(os.environ["NOVA_MAX_TURNS"])

@@ -12,6 +12,27 @@ import time
 from pathlib import Path
 
 
+def _sanitised(messages: list[dict]) -> list[dict]:
+    """Copy messages for disk: replace bulky base64 image data with a note,
+    so saved sessions stay small (and secrets/base64 don't pile up)."""
+    clean = json.loads(json.dumps(messages))
+    for m in clean:
+        content = m.get("content")
+        if isinstance(content, list):
+            new_parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    url = (part.get("image_url") or {}).get("url", "")
+                    if len(url) > 1000:
+                        mime = url[5:].split(";")[0] if url.startswith("data:") else "image"
+                        new_parts.append({"type": "text",
+                                          "text": f"[attached {mime} omitted from saved session]"})
+                        continue
+                new_parts.append(part)
+            m["content"] = new_parts
+    return clean
+
+
 def estimate_tokens(messages: list[dict]) -> int:
     """Rough chars/4 estimate — good enough for compaction triggers."""
     total = 0
@@ -103,7 +124,7 @@ class Session:
         path = self._dir() / f"{stamp}.json"
         path.write_text(json.dumps({
             "saved_at": time.time(), "turns": self.turns,
-            "usage": self.total_usage, "messages": self.messages,
+            "usage": self.total_usage, "messages": _sanitised(self.messages),
         }, indent=1), encoding="utf-8")
         # 'latest' pointer for --continue
         (self._dir() / "latest.json").write_text(

@@ -17,8 +17,11 @@ Event protocol yielded by :meth:`Provider.stream_chat`::
 from __future__ import annotations
 
 import json
+import mimetypes
+import secrets
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Iterator
 
 from nova.config import Config
@@ -26,6 +29,28 @@ from nova.config import Config
 
 class ProviderError(RuntimeError):
     pass
+
+
+def build_multipart(fields: dict[str, str], file_field: str, filename: str,
+                    data: bytes, content_type: str) -> tuple[bytes, str]:
+    """Build a multipart/form-data body. Returns (body, Content-Type header).
+
+    Pure function — unit-tested without any network.
+    """
+    boundary = "----nova" + secrets.token_hex(12)
+    chunks: list[bytes] = []
+    for key, value in fields.items():
+        chunks.append(f"--{boundary}\r\n".encode())
+        chunks.append(f'Content-Disposition: form-data; name="{key}"\r\n\r\n'.encode())
+        chunks.append(f"{value}\r\n".encode())
+    chunks.append(f"--{boundary}\r\n".encode())
+    chunks.append(
+        f'Content-Disposition: form-data; name="{file_field}"; '
+        f'filename="{filename}"\r\n'.encode())
+    chunks.append(f"Content-Type: {content_type}\r\n\r\n".encode())
+    chunks.append(data)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
 def _short(err: Exception, limit: int = 400) -> str:
@@ -182,6 +207,43 @@ class Provider:
             if event["type"] == "text":
                 text_parts.append(event["text"])
         return "".join(text_parts).strip()
+
+    # -- audio transcription (for /voice) ---------------------------------------
+    def transcribe_audio(self, path: str | Path, audio_model: str | None = None) -> str:
+        """POST /audio/transcriptions. Needs a provider that offers it
+        (OpenAI whisper-1, Groq whisper-large-v3, ...). Ollama/local servers
+        generally do NOT — the error message says so clearly."""
+        path = Path(path)
+        if not path.exists():
+            raise ProviderError(f"audio file not found: {path}")
+        data = path.read_bytes()
+        ctype = mimetypes.guess_type(path.name)[0] or "audio/wav"
+        body, ctype_header = build_multipart(
+            {"model": audio_model or self.config.audio_model},
+            "file", path.name, data, ctype)
+        url = self.config.effective_base_url() + "/audio/transcriptions"
+        req = urllib.request.Request(url, data=body, method="POST")
+        req.add_header("Content-Type", ctype_header)
+        key = self.config.effective_api_key()
+        if key:
+            req.add_header("Authorization", f"Bearer {key}")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:300] if exc.fp else ""
+            raise ProviderError(
+                f"transcription failed (HTTP {exc.code}): {detail.strip()}\n"
+                "This provider/model may not offer /audio/transcriptions. "
+                "Try OpenAI (whisper-1) or Groq (whisper-large-v3) with "
+                "NOVA_AUDIO_MODEL set, or use a local whisper.cpp server "
+                "via --provider custom.") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise ProviderError(f"transcription request failed: {_short(exc)}") from exc
+        text = (payload.get("text") or "").strip()
+        if not text:
+            raise ProviderError("transcription returned empty text")
+        return text
 
     # -- introspection --------------------------------------------------------
     def list_models(self) -> list[str]:

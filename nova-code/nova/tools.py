@@ -21,6 +21,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 from nova.permissions import PermissionManager
@@ -155,11 +156,13 @@ def tool_summary(name: str, args: dict) -> str:
 
 class ToolRunner:
     def __init__(self, workspace: Path, permissions: PermissionManager,
-                 bash_timeout: int = 120, allow_outside: bool = False):
+                 bash_timeout: int = 120, allow_outside: bool = False,
+                 mcp_manager=None):
         self.workspace = workspace.resolve()
         self.permissions = permissions
         self.bash_timeout = bash_timeout
         self.allow_outside = allow_outside
+        self.mcp_manager = mcp_manager
         self.todos: list[dict] = []
         self._checkpoint_dir: Path | None = None
         self._checkpoint_manifest: list[dict] = []
@@ -182,10 +185,13 @@ class ToolRunner:
     # -- checkpoints / undo -------------------------------------------------------
     def _snapshot(self, target: Path) -> None:
         if self._checkpoint_dir is None:
-            stamp = time.strftime("%Y%m%d-%H%M%S")
+            # Unique suffix: parallel sub-agents must not share a checkpoint dir.
+            stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
             self._checkpoint_dir = self.workspace / ".nova" / "checkpoints" / stamp
             self._checkpoint_dir.mkdir(parents=True, exist_ok=True)
             self._checkpoint_manifest = []
+            (self._checkpoint_dir / "created").write_text(
+                str(time.time_ns()), encoding="utf-8")
         entry = {"path": str(target), "existed": target.exists(), "backup": None}
         if target.is_file():
             rel = target.relative_to(self.workspace) if not self.allow_outside else Path(target.name)
@@ -197,29 +203,99 @@ class ToolRunner:
         (self._checkpoint_dir / "manifest.json").write_text(
             json.dumps(self._checkpoint_manifest, indent=2), encoding="utf-8")
 
-    def undo_last_checkpoint(self) -> str:
-        base = self.workspace / ".nova" / "checkpoints"
+    def _checkpoint_base(self) -> Path:
+        return self.workspace / ".nova" / "checkpoints"
+
+    def _checkpoint_dirs(self) -> list[Path]:
+        """Checkpoints oldest-first, by nanosecond creation stamp."""
+        base = self._checkpoint_base()
         if not base.exists():
-            return "Nothing to undo — no checkpoints yet."
-        dirs = sorted(d for d in base.iterdir() if d.is_dir())
+            return []
+        dirs = [p for p in base.iterdir() if p.is_dir()]
+        dirs.sort(key=lambda d: (
+            int((d / "created").read_text()) if (d / "created").exists()
+            else 0, d.name))
+        return dirs
+
+    def list_checkpoints(self) -> list[dict]:
+        base = self._checkpoint_base()
+        if not base.exists():
+            return []
+        out = []
+        for d in self._checkpoint_dirs():
+            files = []
+            manifest_path = d / "manifest.json"
+            if manifest_path.exists():
+                try:
+                    for e in json.loads(manifest_path.read_text(encoding="utf-8")):
+                        p = Path(e.get("path", ""))
+                        try:
+                            files.append(str(p.relative_to(self.workspace)))
+                        except ValueError:
+                            files.append(str(p))
+                except (json.JSONDecodeError, OSError):
+                    pass
+            out.append({"name": d.name, "files": files})
+        return out
+
+    def restore_checkpoint(self, name: str | None = None) -> str:
+        """Restore a checkpoint (default: latest) and drop it + all newer ones."""
+        dirs = self._checkpoint_dirs()
         if not dirs:
+            raise ToolError("no checkpoints yet — nothing to restore.")
+        if name is None:
+            target = dirs[-1]
+        elif name.isdigit() and 1 <= int(name) <= len(dirs):
+            target = dirs[int(name) - 1]
+        else:
+            matches = [d for d in dirs if d.name == name or d.name.startswith(name)]
+            if not matches:
+                raise ToolError(
+                    f"checkpoint '{name}' not found. "
+                    "Run /rewind to list checkpoints.")
+            target = matches[0]
+        target_idx = dirs.index(target)
+        # Rewind to checkpoint N = undo checkpoints N..end, newest-first,
+        # so the workspace ends up exactly as it was right before N.
+        restored: list[str] = []
+        for d in reversed(dirs[target_idx:]):
+            manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+            for entry in manifest:
+                t = Path(entry["path"])
+                if entry["existed"] and entry["backup"] and Path(entry["backup"]).exists():
+                    t.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(entry["backup"], t)
+                    restored.append(f"restored {self._display(t)}")
+                elif not entry["existed"] and t.exists():
+                    t.unlink()
+                    restored.append(f"removed {self._display(t)}")
+        # Rewind = discard this checkpoint and everything after it.
+        for d in dirs[target_idx:]:
+            shutil.rmtree(d, ignore_errors=True)
+        if self._checkpoint_dir is not None and not self._checkpoint_dir.exists():
+            self._checkpoint_dir = None
+            self._checkpoint_manifest = []
+        seen: set[str] = set()
+        uniq = []
+        for line in restored:
+            if line not in seen:
+                seen.add(line)
+                uniq.append(line)
+        return (f"Rewound to checkpoint {target.name}:\n"
+                + ("\n".join(uniq) or "  (no file changes)"))
+
+    def _display(self, p: Path) -> str:
+        try:
+            return str(p.relative_to(self.workspace))
+        except ValueError:
+            return str(p)
+
+    def undo_last_checkpoint(self) -> str:
+        try:
+            return self.restore_checkpoint(None).replace(
+                "Rewound to checkpoint", "Undid last checkpoint", 1)
+        except ToolError:
             return "Nothing to undo — no checkpoints yet."
-        latest = dirs[-1]
-        manifest = json.loads((latest / "manifest.json").read_text(encoding="utf-8"))
-        restored = []
-        for entry in manifest:
-            target = Path(entry["path"])
-            if entry["existed"] and entry["backup"]:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(entry["backup"], target)
-                restored.append(f"restored {target.relative_to(self.workspace)}")
-            elif not entry["existed"] and target.exists():
-                target.unlink()
-                restored.append(f"removed {target.relative_to(self.workspace)}")
-        shutil.rmtree(latest, ignore_errors=True)
-        self._checkpoint_dir = None
-        self._checkpoint_manifest = []
-        return "Undid last checkpoint (" + latest.name + "):\n" + "\n".join(restored)
 
     # -- dispatch -------------------------------------------------------------------
     def execute(self, name: str, args: dict) -> tuple[str, dict]:
@@ -234,6 +310,10 @@ class ToolRunner:
             raise ToolError(
                 f"Permission denied by the user for '{name}' ({summary}). "
                 "Do not retry the same call; explain and ask how to proceed.")
+        if name.startswith("mcp__"):
+            if self.mcp_manager is None:
+                raise ToolError(f"MCP tool '{name}' called but no MCP manager is attached.")
+            return self.mcp_manager.call(name, args), {}
         handler = getattr(self, f"_tool_{name}", None)
         if handler is None:
             raise ToolError(f"unknown tool '{name}'")

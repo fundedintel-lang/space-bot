@@ -4,6 +4,8 @@
 
 Claude-Code-style terminal agent: task do, ye code padhega, files edit karega,
 commands chalega, tests verify karega — khud loop me, jab tak kaam na ho jaye.
+MCP tools, sub-agents, full-screen TUI, image/file attach, voice input, `/rewind`
+— sab built-in, zero dependencies.
 
 - **0 dependencies** — sirf Python 3.11+ stdlib. `pip install` ka jhanjhat nahi.
 - **Multi-provider** — Ollama (local, offline, free forever), OpenRouter (free models),
@@ -53,7 +55,8 @@ nova --provider groq
 
 ```bash
 cd tumhara-project
-nova
+nova                    # classic REPL — ya baad me dekh lo
+nova --tui              # full-screen TUI (curses) — rango wala
 ```
 
 ```
@@ -66,6 +69,7 @@ One-shot bhi chalta hai (scripts/CI ke liye):
 nova -p "saare tests chalao aur jo fail ho raha hai use fix karo"
 nova --mode plan "is codebase ka architecture audit karo"   # read-only, kuch change nahi karega
 echo "ek palindrome function likho tests ke saath" | nova  # stdin se task
+nova --attach screenshot.png -p "is screenshot me kya problem hai"  # image attach
 ```
 
 ---
@@ -74,7 +78,13 @@ echo "ek palindrome function likho tests ke saath" | nova  # stdin se task
 
 | Feature | Detail |
 |---|---|
-| **11 tools** | `read_file`, `write_file`, `edit_file` (diff preview ke saath), `bash`, `grep`, `glob`, `list_files`, `todo_write`, `git_status`, `git_diff`, `fetch_url` |
+| **11 core tools** | `read_file`, `write_file`, `edit_file` (diff preview ke saath), `bash`, `grep`, `glob`, `list_files`, `todo_write`, `git_status`, `git_diff`, `fetch_url` |
+| **MCP support** | Koi bhi MCP server (`npx`, python, docker) plug karo — uske tools Nova me `mcp__server__tool` ban jayenge. Read-only tools plan-mode me auto-allow hote hain |
+| **Sub-agents** | `task` tool — bade task ko chhote independent agents me bato. Ek step me multiple task calls **parallel** chalte hain, sub-agent apna summary de deta hai |
+| **Full TUI** | `nova --tui` — curses-based full-screen UI: scrollable transcript, live streaming, tool calls, permission prompts (`y`/`n`/`a`), status bar, keyboard navigation |
+| **Attach** | Image (vision models ke liye base64) + text files attach karo — `--attach` flag ya `/attach`. 10MB limit, binary files safely skip ho jati hain |
+| **Voice input** | `/voice` ya `nova voice` — mic se record, provider ke `/audio/transcriptions` se text, phir agent chalu |
+| **`/rewind`** | Har edit se checkpoint hota hai. `/rewind` list kare, `/rewind <n>` kisi bhi checkpoint pe wapas jaye aur uske baad ke sab changes discard kar de |
 | **Permission modes** | `plan` (read-only) · `ask` (har write/shell pe poochho) · `auto` (edits OK, shell poochho) · `bypass` |
 | **Checkpoints + `/undo`** | Har edit se pehle original file `.nova/checkpoints/` me save — agent gadbad kare to ek command me wapas |
 | **Sandbox** | File tools workspace se bahar nahi ja sakte (path escape blocked) |
@@ -90,17 +100,69 @@ echo "ek palindrome function likho tests ke saath" | nova  # stdin se task
 /help        /model [name]     /provider [name]   /mode [name]
 /tools       /context          /cost              /compact
 /clear       /save [name]      /sessions          /resume <name>
-/undo        /init             /doctor            /exit
+/undo        /rewind [n]       /attach [path]     /voice [secs]
+/mcp         /init             /doctor            /exit
 ```
+
+### TUI keys
+
+```
+Enter        task submit / confirm confirm
+y / n / a    permission: yes / no / always
+PgUp PgDn    transcript scroll
+Ctrl-C       cancel current turn
+Ctrl-D       exit
+```
+
+### MCP config
+
+`~/.config/nova/mcp.json` (user-wide) ya `<project>/.nova/mcp.json` (project-wide):
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"]
+    },
+    "fetch": {
+      "command": "python3",
+      "args": ["-m", "some_mcp_server.py"]
+    }
+  }
+}
+```
+
+TOML me bhi daal sakte ho `[mcp_servers.filesystem]` `.nova.toml` me. Har server
+ke tools `mcp__<server>__<tool>` ke naam se agent ke tools me appear karte hain.
+`nova mcp` command status + tools dikhata hai. `readOnlyHint` tools read-only
+permission gate me bhi pass hote hain.
+
+### Sub-agents samjho
+
+`task` tool ek self-contained subtask ek sub-agent ko de deta hai — apna fresh
+session, apna tools (minus nested `task`). Multiple `task` calls ek step me
+**parallel** chalti hain (max 3). Read-only subtasks `readonly: true` se — wo
+`plan` mode me chalte hain, file changes hard-deny. Sub-agent ka final summary
+hi main agent ko milta hai — context clean rehta hai.
+
+### Voice input samjho
+
+`/voice` (ya `nova voice`) mic se audio record karke provider ke
+`/audio/transcriptions` endpoint pe bhejta hai (OpenAI `whisper-1`, Groq
+`whisper-large-v3` ya koi bhi compatible server). Recording ke liye system me
+ek recorder chahiye: Linux pe `ffmpeg` ya `sox`, macOS pe `ffmpeg` (brew).
+Bina recorder ke clear install instructions milte hain, crash nahi hota.
+`NOVA_AUDIO_MODEL` env se model set kar sakte ho.
 
 ### Modes samjho
 
-| Mode | Reads | File edits | Shell | Kab use karo |
-|---|---|---|---|---|
-| `plan` | ✅ | ❌ | ❌ | Code audit, "samjhao ye kaise kaam karta hai" |
-| `ask` | ✅ | poochhega | poochhega | **Default — roz ke kaam ke liye** |
-| `auto` | ✅ | ✅ | poochhega | Jab agent pe bharosa ho, par shell pe nazar |
-| `bypass` | ✅ | ✅ | ✅ | Scripts/CI (`--yes`), trusted sandbox |
+| Mode | Reads | File edits | Shell | MCP non-readonly | Kab use karo |
+|---|---|---|---|---|---|
+| `plan` | ✅ | ❌ | ❌ | ❌ | Code audit, "samjhao ye kaise kaam karta hai" |
+| `ask` | ✅ | poochhega | poochhega | poochhega | **Default — roz ke kaam ke liye** |
+| `auto` | ✅ | ✅ | poochhega | poochhega | Jab agent pe bharosa ho, par shell pe nazar |
+| `bypass` | ✅ | ✅ | ✅ | ✅ | Scripts/CI (`--yes`), trusted sandbox |
 
 ---
 
@@ -110,7 +172,8 @@ Teen jagah se config aata hai (badha hua jeet-ta hai):
 
 1. `~/.config/nova/config.toml` — tumhari machine ki setting
 2. `<project>/.nova.toml` — project ki setting
-3. Env vars — `NOVA_PROVIDER`, `NOVA_MODEL`, `NOVA_MODE`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, ...
+3. Env vars — `NOVA_PROVIDER`, `NOVA_MODEL`, `NOVA_MODE`, `NOVA_MAX_TURNS`,
+   `NOVA_AUDIO_MODEL`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, ...
 
 ```toml
 # .nova.toml example
@@ -118,6 +181,11 @@ provider = "ollama"
 model = "qwen2.5-coder:7b"
 mode = "ask"
 max_turns = 40
+
+# MCP servers (optional)
+[mcp_servers.filesystem]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 ```
 
 `nova init` chala do to `AGENT.md` + `.nova.toml` ban jata hai tumhare project me —
@@ -133,16 +201,12 @@ max_turns = 40
   choice tumhari hai — `nova models` dekho kya available hai.
 - `bash` tool asal shell hai — `ask` mode isiliye default hai. Permission
   prompt ko soch ke haan bolo.
-- Ye ek **v1 hai jo actually chalta hai**, perfect clone nahi. Neeche roadmap
-  me cheezein add hongi step by step.
-
-## Roadmap (aage kya cook karenge)
-
-- [ ] MCP (Model Context Protocol) server support — bahar ke tools plug karo
-- [ ] Sub-agents — bade task ko parallel chhote agents me todo
-- [ ] Rango wala full TUI (jaisa abhi simple terminal UI hai)
-- [ ] Image/file attach, voice input
-- [ ] `/rewind` — checkpoint se beech ka koi bhi point restore
+- Voice input ke liye provider ka `/audio/transcriptions` endpoint hona
+  chahiye — local Ollama me nahi hai, OpenAI/Groq me hai.
+- MCP server khud ek process hai — agar server crash kare to uske tools
+  unavailable ho jate hain, rest of Nova ekdum normal chalta hai.
+- Ye ek real, tested build hai — perfect clone nahi, par roz ke coding kaam
+  ke liye solid hai. Neeche aage bhi improve hota rahega.
 
 ---
 
@@ -151,16 +215,20 @@ max_turns = 40
 ```
 nova-code/
 ├── nova/
-│   ├── cli.py          entry point, REPL, slash commands, doctor/models/init
-│   ├── agent.py        ★ agent loop: model → tools → verify → repeat
-│   ├── providers.py    ek OpenAI-compatible client sab backends ke liye (SSE streaming)
-│   ├── tools.py        11 tools, sandbox, checkpoints/undo
-│   ├── permissions.py  plan/ask/auto/bypass gate
+│   ├── cli.py          entry point, REPL, slash commands, TUI launch, doctor/models/init/mcp/voice
+│   ├── agent.py        ★ agent loop: model → tools → verify → repeat, sub-agents, attach, cancel
+│   ├── providers.py    ek OpenAI-compatible client sab backends ke liye (SSE streaming, audio)
+│   ├── tools.py        11 tools, sandbox, checkpoints/rewind/undo
+│   ├── mcp.py          MCP client — stdio JSON-RPC, mcp__server__tool dispatch
+│   ├── permissions.py  plan/ask/auto/bypass gate, MCP read-only hints
 │   ├── prompt.py       system prompt + project context (AGENT.md, git, tree)
-│   ├── session.py      history, compaction, save/resume
+│   ├── session.py      history, compaction, save/resume, attachments
+│   ├── tui.py          full-screen curses TUI (scroll, prompts, status bar)
+│   ├── voice.py        voice recording (ffmpeg/sox) → transcription
 │   ├── config.py       presets + TOML/env config
 │   └── ui.py           spinner, streaming, diffs, permission prompts
-├── tests/              18 tests — tools, agent loop, provider HTTP, config
+├── tests/              46 tests — tools, agent loop, providers HTTP, MCP (real subprocess),
+│                       sub-agents (parallel), rewind, attach, voice, TUI (pty)
 └── pyproject.toml      zero dependencies, `nova` console script
 ```
 
@@ -168,11 +236,12 @@ nova-code/
 
 ```bash
 cd nova-code
-python3 -m unittest discover -s tests -v    # 18 tests, sab offline (fake server/stub)
+python3 -m unittest discover -s tests -v    # 46 tests, sab offline (fake server/stub)
 ```
 
-Tests me ek fake OpenAI-compatible server hai jo asal HTTP pe streaming +
-tool-call reassembly verify karta hai — bina kisi API key ke.
+Tests me ek fake OpenAI-compatible server + ek real MCP stdio server subprocess
+hian — bina kisi API key ke asli HTTP streaming, tool-call reassembly, MCP
+handshake, sub-agent parallelism, aur TUI rendering (pty) sab verify hota hai.
 
 MIT License. Is repo (`space-bot`) ka hissa hai — `space-team` skill ke saath
 alag se khada hai, use disturb nahi karta.

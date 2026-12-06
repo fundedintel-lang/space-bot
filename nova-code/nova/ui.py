@@ -23,6 +23,7 @@ class UI:
         self._spinner_stop = threading.Event()
         self._spinner_thread: threading.Thread | None = None
         self._in_stream = False
+        self._print_lock = threading.Lock()   # parallel sub-agents print safely
 
     # -- paint helpers ---------------------------------------------------------
     def _c(self, code: str, text: str) -> str:
@@ -37,7 +38,8 @@ class UI:
     def magenta(self, t): return self._c("35", t)
 
     def println(self, text: str = "", *, file=None):
-        print(text, file=file or sys.stdout, flush=True)
+        with self._print_lock:
+            print(text, file=file or sys.stdout, flush=True)
 
     def error(self, text: str):
         self.println(self.red(f"✗ {text}"), file=sys.stderr)
