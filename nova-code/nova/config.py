@@ -149,6 +149,9 @@ class Config:
     model_routing: list[dict] = field(default_factory=list)
     default_route_model: str = ""
     default_route_provider: str = ""
+    # v6: auto-verification and auto-checkpoint
+    auto_verify: bool = True
+    auto_checkpoint: bool = True
 
     # -- derived ------------------------------------------------------------
     @property

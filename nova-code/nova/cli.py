@@ -348,6 +348,33 @@ def handle_command(agent: Agent, ui: UI, raw: str) -> bool:
             ui.println(agent.queue_clear())
         else:
             ui.println(agent.queue_add(" ".join(args)))
+    elif cmd == "/verify":
+        # run the test suite
+        from nova.autoverify import verify_after_changes
+        result = verify_after_changes(agent.config.workspace)
+        ui.println(result.summary())
+    elif cmd == "/checkpoint":
+        from nova.checkpoint import (create_checkpoint, list_checkpoints,
+                                     restore_checkpoint, cleanup_checkpoint)
+        sub = args[0] if args else "list"
+        if sub == "list":
+            ui.println(list_checkpoints(agent.config.workspace))
+        elif sub == "run" or sub == "create":
+            cp = create_checkpoint(agent.config.workspace)
+            ui.println(cp.summary() if cp.created else cp.error)
+        elif sub == "restore":
+            ref = args[1] if len(args) > 1 else ""
+            cp = restore_checkpoint(agent.config.workspace, ref)
+            ui.println(cp.summary() if cp.created else cp.error)
+        elif sub == "clear" or sub == "drop":
+            ref = args[1] if len(args) > 1 else ""
+            if ref:
+                cp = cleanup_checkpoint(agent.config.workspace, ref)
+                ui.println(cp.summary() if cp.created else cp.error)
+            else:
+                ui.println("usage: /checkpoint clear <ref>")
+        else:
+            ui.println("usage: /checkpoint [list|run|restore <ref>|clear <ref>]")
     elif cmd == "/init":
         cmd_init(cfg.workspace, ui)
         agent.refresh_system_prompt()

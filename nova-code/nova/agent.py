@@ -274,6 +274,20 @@ class Agent:
         self._plugin_ctx = ToolContext(
             workspace=config.workspace, permissions=self.permissions,
             config=config)
+        # v6: auto-verification, context compression, injection guard, checkpoints
+        from nova.autoverify import verify_after_changes
+        from nova.compress import compress_messages, estimate_tokens
+        from nova.guard import sanitize_tool_output, should_wrap
+        from nova.checkpoint import create_checkpoint, has_uncommitted_changes
+        self._autoverify = verify_after_changes
+        self._compress_messages = compress_messages
+        self._estimate_tokens = estimate_tokens
+        self._sanitize = sanitize_tool_output
+        self._should_wrap = should_wrap
+        self._create_checkpoint = create_checkpoint
+        self._has_changes = has_uncommitted_changes
+        self.last_verification = None
+        self._track_changed_files: set[str] = set()
         self.subagent_factory = subagent_factory or (
             None if _is_subagent else self._default_subagent)
         self.tools = self._build_tools()
@@ -418,6 +432,17 @@ class Agent:
         self.cancel_event.clear()
         self.route(user_text)
         self.refresh_system_prompt()
+        # v6 context compression: if history is long, summarize older turns
+        if hasattr(self, "_compress_messages"):
+            msgs = self.session.messages
+            if len(msgs) > 40:
+                msgs, report = self._compress_messages(msgs)
+                if report.was_compressed:
+                    if self.ui:
+                        self.ui.println(self.ui.dim(
+                            f"  ↳ context compressed: {report.summarized_count} "
+                            f"messages summarized ({report.messages_before}→"
+                            f"{report.messages_after})"))
         if self.pending_attachments:
             parts = [{"type": "text", "text": user_text}]
             parts.extend(build_attachment_parts(self.pending_attachments))
@@ -470,6 +495,23 @@ class Agent:
             if not tool_calls:
                 self.session.add_assistant(text)
                 final_text = text.strip()
+                # v6 auto-verification: if code was changed, run tests and feed back
+                if self._track_changed_files and self.config.auto_verify:
+                    if self.ui:
+                        self.ui.println(self.ui.dim(
+                            "  ↳ auto-verify: running tests on changed files..."))
+                    vresult = self._autoverify(
+                        self.config.workspace,
+                        changed_files=sorted(self._track_changed_files))
+                    self.last_verification = vresult
+                    # Only append to final text when tests actually ran.
+                    # "No tests found" is not a failure — skip silently.
+                    if vresult.ran:
+                        final_text += f"\n\n{vresult.summary()}"
+                        if not vresult.passed:
+                            final_text += ("\n[Verification failed — continue "
+                                           "fixing the issues, then re-verify.]")
+                self._track_changed_files.clear()
                 break
 
             api_calls = [{
@@ -622,6 +664,30 @@ class Agent:
             result, meta = str(exc), {}
         except Exception as exc:  # MCP errors etc. — feed back, don't crash
             result, meta = f"tool '{name}' failed: {exc}", {}
+        # v6: track changed files for auto-verification
+        if name in ("write_file", "edit_file", "apply_patch"):
+            fp = str(args.get("path") or args.get("file") or "")
+            if fp:
+                self._track_changed_files.add(fp)
+        # v6: auto-checkpoint before destructive ops if changes exist
+        if name in ("bash", "bash_run") and self.config.auto_checkpoint:
+            if self._has_changes(self.config.workspace):
+                cp = self._create_checkpoint(
+                    self.config.workspace,
+                    message=f"nova:pre-{name} checkpoint")
+                if cp.created and self.ui:
+                    self.ui.println(self.ui.dim(
+                        f"  ↳ checkpoint created: {cp.summary()}"))
+        # v6 injection guard: wrap external content (fetch_url, web_search, etc.)
+        if self._should_wrap(name) and isinstance(result, str) and result:
+            guarded = self._sanitize(name, result)
+            if guarded.flagged:
+                flag_note = (f"[⚠️ Injection patterns detected in {name} output: "
+                             f"{', '.join(guarded.matches[:3])}]")
+                result = flag_note + "\n" + guarded.content
+            else:
+                result = guarded.content
+            meta = {**meta, "guarded": True, "flagged": guarded.flagged}
         if self.ui:
             self.ui.tool_result(name, result, meta)
         # PostToolUse hooks run after the call; their notes are visible to us.

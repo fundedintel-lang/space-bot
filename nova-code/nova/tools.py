@@ -223,6 +223,12 @@ TOOL_DEFS: list[dict] = [
             "Remove a git worktree by path.",
             {"path": {"type": "string"}},
             ["path"]),
+    _schema("verify",
+            "Run the project's test suite and report results. Use after "
+            "making code changes to verify nothing broke. Returns pass/fail "
+            "with test output.",
+            {"timeout": {"type": "integer", "description": "Test timeout in seconds (default 120)"}},
+            []),
     _schema("memory_read",
             "Read the persistent memory file (.nova/memory.md) for this "
             "workspace. Use to recall facts, preferences, or decisions from "
@@ -1037,6 +1043,15 @@ class ToolRunner:
         # force-remove the worktree directory
         self._run_git(["worktree", "remove", "--force", str(wt_path)])
         return f"Removed worktree {wt_path}", {}
+
+    # -- auto-verification tool -------------------------------------------------------
+    def _tool_verify(self, args):
+        from nova.autoverify import verify_after_changes
+        timeout = int(args.get("timeout") or 120)
+        result = verify_after_changes(
+            self.workspace, changed_files=None, timeout=timeout)
+        self._last_verify = result
+        return result.summary(), {"passed": result.passed}
 
     # -- notebook (.ipynb) tools ------------------------------------------------------
     def _load_nb(self, path: Path) -> dict:
