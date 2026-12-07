@@ -333,6 +333,21 @@ def handle_command(agent: Agent, ui: UI, raw: str) -> bool:
         else:
             ui.println(f"  current style: {cfg.output_style}")
             ui.println(ui.dim("  available: " + ", ".join(valid)))
+    elif cmd in ("/queue", "/queue-add"):
+        if not args:
+            ui.println("  usage: /queue <task>   (add), /queue run (run next), /queue list, /queue clear")
+        elif args[0] == "run":
+            result = agent.queue_run_next()
+            if result is None:
+                ui.println("  (queue is empty)")
+            else:
+                ui.println(result)
+        elif args[0] == "list":
+            ui.println(agent.queue_list())
+        elif args[0] == "clear":
+            ui.println(agent.queue_clear())
+        else:
+            ui.println(agent.queue_add(" ".join(args)))
     elif cmd == "/init":
         cmd_init(cfg.workspace, ui)
         agent.refresh_system_prompt()

@@ -13,6 +13,28 @@ MCP tools, sub-agents, full-screen TUI, image/file attach, voice input, `/rewind
   OpenAI-compatible server. Beech session me `/provider` se switch karo.
 - **Tumhara data, tumhara PC** — local model use karo to kuch bahar jata hi nahi.
 
+
+---
+
+## v5 Power Multipliers (beyond Claude Code parity)
+
+- **Agent Types** — `explorer`, `implementer`, `reviewer` presets. Delegate a
+  subtask to a specialized agent with the right tools and mindset. Use the `task`
+  tool's `type` parameter to pick one.
+- **Model Routing** — route each task to the right model automatically. Define
+  regex rules in config (`model_routing`) or use the built-in complexity heuristic
+  (`route_by_complexity`). Simple tasks → fast/cheap model; complex tasks → strong model.
+- **GitHub CLI Integration** — full `gh` tooling: `gh_pr_create`, `gh_pr_view`,
+  `gh_issue_view`, `gh_run`. Manage PRs, issues, and CI runs directly from Nova Code.
+- **Plugin System** — write your own custom tools in Python. Drop `.py` files in
+  `~/.config/nova/plugins/` or `<workspace>/.nova/plugins/`. Each function becomes
+  a callable tool. Full `ToolContext` with workspace, permissions, and subprocess access.
+- **Git Worktrees** — `worktree_create`, `worktree_list`, `worktree_remove`. Spin up
+  isolated parallel worktrees for conflict-free parallel task execution.
+- **Task Queue** — `/queue <task>` to chain multiple tasks. Run them sequentially
+  with context carryover via `/queue run`, list with `/queue list`, clear with
+  `/queue clear`.
+
 ---
 
 ## Quickstart (2 minute)

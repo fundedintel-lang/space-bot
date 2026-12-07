@@ -51,10 +51,11 @@ TASK_TOOL_DEF = {
         "description": (
             "Delegate a self-contained subtask to a sub-agent that works "
             "independently in the same workspace and returns a summary. "
-            "Use for parallel exploration (e.g. audit two modules at once) "
-            "or to keep the main context clean. The sub-agent has the same "
-            "tools except it cannot delegate further. Set readonly=true "
-            "for exploration-only subtasks."),
+            "Use for parallel exploration or to keep the main context clean. "
+            "The 'type' selects a specialized agent preset: explorer "
+            "(read-only deep research), implementer (full-power changes, "
+            "default), or reviewer (read-only code review). Multiple task "
+            "calls run in parallel."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -62,8 +63,11 @@ TASK_TOOL_DEF = {
                                 "description": "Short label, e.g. 'audit auth module'"},
                 "prompt": {"type": "string",
                            "description": "Complete instructions for the sub-agent"},
+                "type": {"type": "string",
+                         "enum": ["explorer", "implementer", "reviewer"],
+                         "description": "Agent preset (default: implementer)"},
                 "readonly": {"type": "boolean",
-                             "description": "True = read-only sub-agent (plan mode)"},
+                             "description": "Deprecated: use type='explorer' for read-only"},
             },
             "required": ["prompt"],
         },
@@ -201,10 +205,12 @@ class Agent:
                  confirmer=None, *, _is_subagent: bool = False,
                  _confirm_lock: threading.Lock | None = None,
                  _mcp_manager: MCPManager | None = None,
-                 subagent_factory=None, connect_mcp: bool = True):
+                 subagent_factory=None, connect_mcp: bool = True,
+                 _agent_type=None):
         self.config = config
         self.ui = ui
         self.is_subagent = _is_subagent
+        self.agent_type = _agent_type
         self.provider = provider or Provider(config)
         self._confirm_lock = _confirm_lock or threading.Lock()
         self.cancel_event = threading.Event()
@@ -256,6 +262,18 @@ class Agent:
         # Custom slash commands: discover + inject catalog.
         from nova.commands import load_commands
         self.custom_commands = load_commands(config.workspace)
+        # Model routing: pick model per task.
+        from nova.routing import RoutingConfig
+        self.router = RoutingConfig.from_config(config)
+        self._route_info = ""
+        # Task queue: multiple tasks run in sequence, context carries over.
+        self.task_queue: list[str] = []
+        # Plugins: load custom tools from user + project dirs.
+        from nova.plugins import ToolContext, load_plugins
+        self.plugins = load_plugins(config.workspace)
+        self._plugin_ctx = ToolContext(
+            workspace=config.workspace, permissions=self.permissions,
+            config=config)
         self.subagent_factory = subagent_factory or (
             None if _is_subagent else self._default_subagent)
         self.tools = self._build_tools()
@@ -268,6 +286,9 @@ class Agent:
             tools.append(SKILL_TOOL_DEF)
         if self.mcp.connected:
             tools.extend(self.mcp.tool_defs())
+        # plugin tools (custom user tools)
+        for plugin in self.plugins:
+            tools.append(plugin.schema())
         return tools
 
     def _refresh_skills_prompt(self):
@@ -299,27 +320,37 @@ class Agent:
 
     # -- sub-agents -----------------------------------------------------------------
     def _default_subagent(self, prompt: str, description: str = "task",
-                          readonly: bool = False) -> str:
+                          readonly: bool = False, agent_type: str = "") -> str:
         from dataclasses import replace as dc_replace
-        child_mode = "plan" if (readonly or self.config.mode == "plan") else self.config.mode
+        from nova.agenttypes import get_agent_type
+        atype = get_agent_type(agent_type or ("explorer" if readonly else "implementer"))
+        child_mode = atype.mode if atype.mode != "auto" else (
+            "plan" if self.config.mode == "plan" else self.config.mode)
         child_cfg = dc_replace(self.config, mode=child_mode)
         child_ui = _SubagentUI(self.ui) if self.ui else None
         child = Agent(
             child_cfg, ui=child_ui, provider=self.provider,
             confirmer=self.permissions.confirmer,
             _is_subagent=True, _confirm_lock=self._confirm_lock,
-            _mcp_manager=self.mcp)
+            _mcp_manager=self.mcp, _agent_type=atype)
         child.permissions._always = set(self.permissions._always)
+        # Restrict the child's toolset to the agent type's allow-list.
+        if atype.tools != ["*"]:
+            allowed = set(atype.tools)
+            child.tools = [t for t in child.tools
+                           if t["function"]["name"] in allowed]
         if self.ui:
-            self.ui.println(self.ui.dim(f"  ↳ sub-agent [{description}] started"
-                                        + (" (read-only)" if child_mode == "plan" else "")))
+            self.ui.println(self.ui.dim(f"  ↳ sub-agent [{description}] "
+                                        f"({atype.name}) started"))
         instruction = (
-            f"You are a sub-agent delegated one subtask: {description}\n\n"
+            f"You are a {atype.name.upper()} sub-agent delegated one subtask: "
+            f"{description}\n\n"
             f"{prompt}\n\n"
             "Work autonomously, verify with tools/tests where relevant, and "
             "finish with a concise summary: what you found/changed, evidence "
             "(test output, files), and anything the main agent should know. "
-            "Your summary is all the main agent will see of your work.")
+            "Your summary is all the main agent will see of your work.\n\n"
+            + atype.system_suffix)
         try:
             final = child.run_turn(instruction)
         except ProviderError as exc:
@@ -331,9 +362,61 @@ class Agent:
         return final or "(sub-agent returned no summary)"
 
     # -- one user turn ------------------------------------------------------------
+    def route(self, task_text: str):
+        """Pick (model, provider) for this task via routing rules.
+        If the routed model differs from the current one, rebuild the
+        provider so the change takes effect for this turn."""
+        if not self.router.rules:
+            return
+        model, prov = self.router.route(task_text)
+        if not model:
+            return
+        self._route_info = f" (routed → {model}" + (f"/{prov}" if prov else "") + ")"
+        if (model != self.config.effective_model()
+                or (prov and prov != self.config.provider)):
+            try:
+                from dataclasses import replace as dc_replace
+                new_cfg = dc_replace(self.config, model=model,
+                                     provider=prov or self.config.provider)
+                self.provider = Provider(new_cfg)
+                if self.ui:
+                    self.ui.println(self.ui.dim(
+                        f"  ⚙ routed task to {model} ({prov})"))
+            except Exception:
+                # routing failure must never break the turn
+                self._route_info = ""
+
+    # -- task queue -----------------------------------------------------------------
+    def queue_add(self, task: str) -> str:
+        """Add a task to the queue to run after the current one."""
+        task = (task or "").strip()
+        if not task:
+            return "nothing to queue (empty task)"
+        self.task_queue.append(task)
+        return f"queued ({len(self.task_queue)} pending): {task[:80]}"
+
+    def queue_list(self) -> str:
+        if not self.task_queue:
+            return "(queue is empty)"
+        lines = [f"{i+1}. {t}" for i, t in enumerate(self.task_queue)]
+        return "\n".join(lines)
+
+    def queue_clear(self) -> str:
+        n = len(self.task_queue)
+        self.task_queue = []
+        return f"cleared {n} queued task(s)"
+
+    def queue_run_next(self) -> str | None:
+        """Pop and run the next queued task. Returns final text or None."""
+        if not self.task_queue:
+            return None
+        task = self.task_queue.pop(0)
+        return self.run_turn(task)
+
     def run_turn(self, user_text: str) -> str:
         """Run one task to completion. Returns the model's final text."""
         self.cancel_event.clear()
+        self.route(user_text)
         self.refresh_system_prompt()
         if self.pending_attachments:
             parts = [{"type": "text", "text": user_text}]
@@ -505,15 +588,33 @@ class Agent:
                 return ("Permission denied for sub-agent delegation. "
                         "Do the task directly instead."), {}
             try:
-                result = self.subagent_factory(
-                    str(args.get("prompt") or ""),
-                    str(args.get("description") or "task"),
-                    bool(args.get("readonly")))
+                agent_type = str(args.get("type") or "")
+                import inspect as _inspect
+                sig = _inspect.signature(self.subagent_factory)
+                if len(sig.parameters) >= 4:
+                    result = self.subagent_factory(
+                        str(args.get("prompt") or ""),
+                        str(args.get("description") or "task"),
+                        bool(args.get("readonly")), agent_type)
+                else:
+                    result = self.subagent_factory(
+                        str(args.get("prompt") or ""),
+                        str(args.get("description") or "task"),
+                        bool(args.get("readonly")))
             except Exception as exc:  # a sub-agent must never crash the parent
                 result = f"sub-agent crashed: {exc}"
             if self.ui:
                 self.ui.tool_result(name, result, {})
             return result, {}
+
+        # Plugin tool dispatch (custom user tools).
+        plugin = next((p for p in self.plugins if p.name == name), None)
+        if plugin is not None:
+            result = plugin.call(args, self._plugin_ctx)
+            meta = {}
+            if self.ui:
+                self.ui.tool_result(name, result, meta)
+            return result, meta
 
         try:
             result, meta = self.runner.execute(name, args)

@@ -145,6 +145,11 @@ class Config:
     # -- theme: default | dark | light | mono ------------------------------
     theme: str = "default"
 
+    # -- model routing (pick model by task text regex, first match wins) --
+    model_routing: list[dict] = field(default_factory=list)
+    default_route_model: str = ""
+    default_route_provider: str = ""
+
     # -- derived ------------------------------------------------------------
     @property
     def preset(self) -> Preset:
@@ -211,6 +216,8 @@ def _apply(cfg: Config, data: dict) -> None:
         cfg.allowed_tools = [str(x) for x in data["allowed_tools"]]
     if isinstance(data.get("denied_tools"), list):
         cfg.denied_tools = [str(x) for x in data["denied_tools"]]
+    if isinstance(data.get("model_routing"), list):
+        cfg.model_routing = [dict(x) for x in data["model_routing"] if isinstance(x, dict)]
     if "max_turns" in data:
         try:
             cfg.max_turns = int(data["max_turns"])

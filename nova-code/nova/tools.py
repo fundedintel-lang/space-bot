@@ -208,6 +208,21 @@ TOOL_DEFS: list[dict] = [
             {"staged": {"type": "boolean"},
              "path": {"type": "string"}},
             []),
+    _schema("worktree_create",
+            "Create a git worktree at a new path for isolated parallel work. "
+            "Returns the worktree path. Useful for running tasks in parallel "
+            "on separate branches without conflicts.",
+            {"path": {"type": "string", "description": "Where to create the worktree"},
+             "branch": {"type": "string", "description": "Branch name (created if missing)"}},
+            ["path"]),
+    _schema("worktree_list",
+            "List all git worktrees in the repository.",
+            {},
+            []),
+    _schema("worktree_remove",
+            "Remove a git worktree by path.",
+            {"path": {"type": "string"}},
+            ["path"]),
     _schema("memory_read",
             "Read the persistent memory file (.nova/memory.md) for this "
             "workspace. Use to recall facts, preferences, or decisions from "
@@ -221,6 +236,30 @@ TOOL_DEFS: list[dict] = [
             {"text": {"type": "string", "description": "The note to remember"},
              "section": {"type": "string", "description": "Optional section heading to update"}},
             ["text"]),
+    _schema("gh_pr_create",
+            "Create a GitHub pull request using the gh CLI. Requires gh "
+            "authenticated. Pass a title and body; base/head default to the "
+            "repo default branch and current branch.",
+            {"title": {"type": "string"},
+             "body": {"type": "string", "description": "PR description"},
+             "base": {"type": "string", "description": "Base branch"},
+             "head": {"type": "string", "description": "Head branch"},
+             "draft": {"type": "boolean"}},
+            ["title"]),
+    _schema("gh_pr_view",
+            "View a GitHub pull request (status, diff summary) using gh.",
+            {"number": {"type": "integer"}},
+            ["number"]),
+    _schema("gh_issue_view",
+            "View a GitHub issue using gh.",
+            {"number": {"type": "integer"}},
+            ["number"]),
+    _schema("gh_run",
+            "List or trigger GitHub Actions workflow runs using gh.",
+            {"list": {"type": "boolean", "description": "List recent runs"},
+             "workflow": {"type": "string", "description": "Workflow name/ID to trigger"},
+             "status": {"type": "string", "enum": ["completed", "in_progress", "queued"]}},
+            []),
     _schema("fetch_url",
             "Fetch a URL and return its text content (truncated). "
             "Useful for docs/errors. Does not execute JavaScript.",
@@ -933,6 +972,71 @@ class ToolRunner:
             if title and url:
                 results.append({"title": title, "url": url, "snippet": snippet})
         return results
+
+    # -- GitHub CLI (gh) tools -------------------------------------------------------
+    def _run_gh(self, cmd: list[str]) -> tuple[str, dict]:
+        try:
+            proc = subprocess.run(["gh", *cmd],
+                                  capture_output=True, text=True, timeout=60,
+                                  encoding="utf-8", errors="replace",
+                                  cwd=str(self.workspace))
+        except FileNotFoundError:
+            raise ToolError("gh CLI is not installed or not on PATH. "
+                            "Install from https://cli.github.com")
+        except subprocess.TimeoutExpired:
+            raise ToolError("gh command timed out.")
+        out = (proc.stdout or "") + (proc.stderr or "")
+        if proc.returncode != 0:
+            raise ToolError(_truncate(out.strip() or "gh command failed"))
+        return _truncate(out.strip() or "(no output)"), {"exit_code": 0}
+
+    def _tool_gh_pr_create(self, args):
+        cmd = ["pr", "create", "--title", args["title"]]
+        if args.get("body"):
+            cmd += ["--body", args["body"]]
+        if args.get("base"):
+            cmd += ["--base", args["base"]]
+        if args.get("head"):
+            cmd += ["--head", args["head"]]
+        if args.get("draft"):
+            cmd.append("--draft")
+        return self._run_gh(cmd)
+
+    def _tool_gh_pr_view(self, args):
+        return self._run_gh(["pr", "view", str(args["number"])])
+
+    def _tool_gh_issue_view(self, args):
+        return self._run_gh(["issue", "view", str(args["number"])])
+
+    def _tool_gh_run(self, args):
+        if args.get("list") or not args.get("workflow"):
+            return self._run_gh(["run", "list", "--limit", "10"])
+        cmd = ["run", "run", args["workflow"]]
+        if args.get("status"):
+            cmd += ["--status", args["status"]]
+        return self._run_gh(cmd)
+
+    # -- git worktree tools ----------------------------------------------------------
+    def _tool_worktree_create(self, args):
+        wt_path = self._resolve(args["path"])
+        branch = args.get("branch", "")
+        cmd = ["worktree", "add", "-b", str(wt_path)] if branch else ["worktree", "add", str(wt_path)]
+        if branch:
+            cmd = ["worktree", "add", "-b", branch, str(wt_path)]
+        else:
+            cmd = ["worktree", "add", str(wt_path)]
+        out, _ = self._run_git(cmd)
+        return out, {"path": str(wt_path)}
+
+    def _tool_worktree_list(self, args):
+        out, _ = self._run_git(["worktree", "list", "--porcelain"])
+        return out, {}
+
+    def _tool_worktree_remove(self, args):
+        wt_path = self._resolve(args["path"])
+        # force-remove the worktree directory
+        self._run_git(["worktree", "remove", "--force", str(wt_path)])
+        return f"Removed worktree {wt_path}", {}
 
     # -- notebook (.ipynb) tools ------------------------------------------------------
     def _load_nb(self, path: Path) -> dict:
