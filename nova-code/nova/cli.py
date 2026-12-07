@@ -375,6 +375,75 @@ def handle_command(agent: Agent, ui: UI, raw: str) -> bool:
                 ui.println("usage: /checkpoint clear <ref>")
         else:
             ui.println("usage: /checkpoint [list|run|restore <ref>|clear <ref>]")
+    elif cmd == "/tools":
+        ui.println(f"  {len(agent.tools)} tools available:")
+        for t in agent.tools:
+            ui.println(f"    {t['function']['name']}")
+    elif cmd == "/status":
+        ui.println(f"  workspace: {agent.config.workspace}")
+        ui.println(f"  mode: {agent.config.mode}")
+        ui.println(f"  model: {agent.config.model}")
+        ui.println(f"  provider: {agent.config.provider}")
+        ui.println(f"  session messages: {len(agent.session.messages)}")
+        ui.println(f"  plugins: {len(agent.plugins)}")
+        ui.println(f"  routing: {'enabled' if agent.router and agent.router.rules else 'off'}")
+    elif cmd == "/history":
+        for i, m in enumerate(agent.session.messages):
+            role = m.get("role", "?")
+            content = str(m.get("content", ""))[:80]
+            ui.println(f"  [{i}] {role}: {content}")
+    elif cmd == "/clear":
+        agent.session.messages.clear()
+        ui.println("  Conversation cleared.")
+    elif cmd == "/export":
+        import json
+        path = agent.config.workspace / f"session_{int(__import__('time').time())}.json"
+        path.write_text(json.dumps({
+            "messages": agent.session.messages,
+            "config": {"model": agent.config.model, "provider": agent.config.provider},
+        }, indent=2))
+        ui.println(f"  Exported to {path}")
+    elif cmd == "/model":
+        if args:
+            agent.config.model = args[0]
+            ui.println(f"  Model set to: {agent.config.model}")
+        else:
+            ui.println(f"  Current model: {agent.config.model}")
+    elif cmd == "/doctor":
+        from nova.autoverify import detect_runner
+        from nova.checkpoint import is_git_repo
+        ui.println("  Environment check:")
+        import sys
+        ui.println(f"    Python: {sys.version.split()[0]}")
+        ui.println(f"    Git: {'✓' if is_git_repo(agent.config.workspace) else '✗'}")
+        runner = detect_runner(agent.config.workspace)
+        ui.println(f"    Test runner: {runner or 'none detected'}")
+        ui.println(f"    Tools: {len(agent.tools)}")
+        ui.println(f"    Plugins: {len(agent.plugins)}")
+        ui.println(f"    MCP: {'connected' if agent.mcp.connected else 'off'}")
+        ui.println(f"    Routing: {'on' if agent.router and agent.router.rules else 'off'}")
+    elif cmd == "/knowledge":
+        from nova.v7tools import V7Tools
+        v7 = V7Tools(agent.config.workspace)
+        if args and args[0] == "save":
+            if len(args) >= 3:
+                result, _ = v7.knowledge_save({"key": args[1], "value": args[2]})
+                ui.println(f"  {result}")
+            else:
+                ui.println("  usage: /knowledge save <key> <value>")
+        elif args and args[0] == "search":
+            if len(args) >= 2:
+                result, _ = v7.knowledge_search({"query": args[1]})
+                ui.println(f"  {result}")
+            else:
+                ui.println("  usage: /knowledge search <query>")
+        else:
+            ui.println("  usage: /knowledge [save <key> <value> | search <query>]")
+    elif cmd == "/sessions":
+        from nova.v7tools import V7Tools
+        v7 = V7Tools(agent.config.workspace)
+        result, _ = v7.session_list({})
+        ui.println(f"  {result}")
     elif cmd == "/init":
         cmd_init(cfg.workspace, ui)
         agent.refresh_system_prompt()

@@ -292,10 +292,17 @@ def tool_summary(name: str, args: dict) -> str:
     return name
 
 
+# v7: 100 power features — merge schemas into TOOL_DEFS
+from nova.v7tools import v7_schemas as _v7_schemas
+TOOL_DEFS.extend(_v7_schemas())
+
+
 class ToolRunner:
     def __init__(self, workspace: Path, permissions: PermissionManager,
                  bash_timeout: int = 120, allow_outside: bool = False,
                  mcp_manager=None):
+        from nova.v7tools import V7Tools
+        self._v7 = V7Tools(workspace)
         self.workspace = workspace.resolve()
         self.permissions = permissions
         self.bash_timeout = bash_timeout
@@ -456,6 +463,11 @@ class ToolRunner:
             return self.mcp_manager.call(name, args), {}
         handler = getattr(self, f"_tool_{name}", None)
         if handler is None:
+            # v7: delegate to V7Tools for the 100 power features
+            if getattr(self, "_v7", None) is not None:
+                v7_handler = getattr(self._v7, name, None)
+                if v7_handler is not None:
+                    return v7_handler(args)
             raise ToolError(f"unknown tool '{name}'")
         return handler(args)
 
